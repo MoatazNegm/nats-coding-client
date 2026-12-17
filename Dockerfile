@@ -1,4 +1,4 @@
-# qnx-nats-client: the client app as a container image. No key and no config file is baked in:
+# coder-client: the coder client app (from qnx-nats-client 1.4) as a container image. No key and no config file is baked in:
 #   /etc/qnx/config.env   the config file (bind mount, read-only)
 #   /keys                 the keys (bind mount, READ-ONLY; made before with ./keys.sh or given by the user)
 #   /data                 the restart-safe state and the logs (bind mount, read-write)

@@ -97,7 +97,7 @@ app_logs() {
 # app_status: one block: version, supervisor, the services (run.sh status), set-up.
 app_status() {
   local p
-  echo "app: qnx-$APP_ROLE version $APP_VERSION"
+  echo "app: ${APP_NAME:-qnx-$APP_ROLE} version $APP_VERSION"
   echo "config: $CONF"
   echo "state: $APP_STATE"
   if role_set_up; then echo "set-up: made"; else echo "set-up: NOT made (./app.sh setup)"; fi
@@ -147,7 +147,7 @@ app_main() {
     selftest) exec "$SKILL_DIR/selftest.sh" "$@" ;;
     logs)     app_logs "$@" ;;
     run)      app_run ;;
-    version)  echo "qnx-$APP_ROLE $APP_VERSION" ;;
+    version)  echo "${APP_NAME:-qnx-$APP_ROLE} $APP_VERSION" ;;
     *)        app_usage ;;
   esac
 }

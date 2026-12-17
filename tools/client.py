@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""client: the client (contributor node) role of the QNX NATS architecture (plan 18.3-18.7).
+"""coder client: the client (contributor node) of the CODER channel, built on the QNX NATS client (plan 18.3-18.7).
+
+The coder rules (coder client 1.5):
+- The coder master asks through the broker for a fix or a new feature; its signed task carries the request in
+  detail and the NAME of a temporary git repo with the code. No code goes through the broker.
+- Clients compete: the broker offers the task to every capable client; a client answers ONLY when it is free
+  (nothing runs, nothing waits, no other offer in hand), and the first free client that answers wins it. A busy
+  client does not answer at all (--ready-only, QNX_READY_ONLY=1, the default), so the broker never queues a task on
+  it: when no client is free the task waits at the broker (held, no_answer) and is offered again on the next
+  announce. A client announces at once when it has finished a task.
+- The winner is busy until it has finished. Its reply is a PULL REQUEST to the master's temp repo (--reply pr,
+  the default): the change is pushed and the pull request opened (on GitHub by --pr-cmd, examples/pr-github.sh:
+  fork, push, open the pull request; in the lab: the ref refs/pull/N/head of the master's local temp repo), and
+  the signed result names only {url: the master's temp repo, ref: pull/N/head, head: the commit}.
 
 run           connect with the key file from the user, announce, answer the broker's offers (ready when idle),
               take tasks, keep the own queue on disk, run one task at a time, send signed results; for a
@@ -34,13 +47,14 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         check_tags, check_task, connect, die, loads, make_result, now, open_env, read_json,
                         read_secret_file, request_json, result_expiry, seal, sha256hex, store_chunk, valid_pub, write_json,
                         answer_headers, b64e, b64d, single_instance, write_pid, HEX64_RE, CODE_RE,
-                        allow_list, git_env, publish_repo, url_allowed,
+                        allow_list, git_env, publish_repo, url_allowed, check_repo_url,
                         deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT,
                         check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo,
                         INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
 import client_dr  # noqa: E402  (1.4.0) a delegated standby master
 
-CLIENT_VERSION = "qnxc-1.4"                  # 1.4: takes what a delegated standby master signs (client_dr)
+CLIENT_VERSION = "coder-1.5"                 # coder client 1.5 (from qnxc-1.4): replies as a pull request on the
+                                             # master's temp repo, answers an offer only when free (ready only)
 SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
 ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a directory of spool/ (as ID_RE: no dot)
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
@@ -326,7 +340,7 @@ class Client:
         except Exception:
             self.log("error", traceback.format_exc()[-400:])
             out = canon({"ok": False, "code": "internal"})
-        if msg.reply:
+        if msg.reply and out is not None:                     # (coder 1.5) None: an offer this busy client leaves unanswered
             await msg.respond(out)
 
     def take_offer(self, o):
@@ -344,6 +358,10 @@ class Client:
         if ready:
             self.offer = {"q": q, "task_id": tid, "until": time.time() + w + self.a.offer_hold, "granted": False}
             self.save()
+        elif self.a.ready_only:                               # (coder 1.5) a client that is not free does not answer:
+            self.log("offer", tid, "not answered (coder rule: only a free client competes;",   # the broker never
+                     "busy" if busy or self.st["queue"] else "another offer in hand", ")")     # queues it here
+            return None
         self.log("offer", tid, "answered", "ready" if ready else ("busy" if busy or self.st["queue"] else "not ready (another offer in hand)"))
         return self.sealed("offer_answer", {"re": q, "task_id": tid, "ready": ready, "busy": busy,
                                             "queued": len(self.st["queue"])})
@@ -523,7 +541,10 @@ class Client:
                 self.st["tasks"].pop(tid, None)
                 self.st["sessions"].pop(tid, None)
                 self.save()
-                await self.flush_outbox()
+                if self.a.ready_only and not self.st["queue"]:
+                    await self.announce()                      # (coder 1.5) free again: the broker tries its held tasks
+                else:                                          # now (announce also sends the outbox)
+                    await self.flush_outbox()
 
     async def run_task(self, tid):
         task = self.st["tasks"][tid]["env"]["data"]
@@ -992,6 +1013,8 @@ class Client:
                               len(hits), "; ".join("%s (%s)" % h for h in hits[:10]) + (" ..." if len(hits) > 10 else "")))
         with open(self.p("tasks", tid, "patch.diff"), "wb") as f:
             f.write(diff)
+        if self.a.reply == "pr":                                           # (coder 1.5) the reply is a pull request
+            return await self.open_pr(tid, b, repo, head, len(diff))
         self.old_results()
         name = "r-" + secrets.token_hex(16)
         url, _bare = await asyncio.get_event_loop().run_in_executor(None, lambda: publish_repo(
@@ -1002,6 +1025,62 @@ class Client:
         self.log("result repo", tid, name, "made after the scan (no path of the deny list, no text that looks like a key "
                  "or a token, no link):", len(diff), "bytes of change, commit", head[:12])
         return {"url": url, "ref": "result", "head": head}
+
+    async def open_pr(self, tid, b, repo, head, nbytes):
+        """(coder 1.5) The reply as a PULL REQUEST to the master's temp repo b {url, ref, base}: the one result
+        commit `head` (built on b.base, scanned already) is offered to the master's repo.
+        - With --pr-cmd (a real git host, examples/pr-github.sh): run as CMD TASK_ID BASE_URL BASE_REF REPO HEAD; the
+          script forks the master's repo into this node's account, pushes HEAD as a branch of the fork and opens the
+          pull request; it prints the fork's clone URL and, as its LAST line, the pull request's number.
+        - Without it, a master repo that is a local path or file:// (the lab): HEAD is pushed into the master's repo
+          as refs/pull/N/head (N: the next free number), as a git host keeps a pull request.
+        Returns the result repo for the signed result: {url: the master's repo, ref: pull/N/head, head}."""
+        url = b["url"]
+        if self.a.pr_cmd:
+            def run():
+                import subprocess
+                try:
+                    r = subprocess.run(shlex.split(self.a.pr_cmd) + [tid, url, b["ref"], repo, head], stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=900)
+                except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                    raise Refused("pr_failed", "the pull request command could not be run to its end (%s)" % type(e).__name__)
+                if r.returncode != 0:
+                    raise Refused("pr_failed", "the pull request command ended with exit code %d (see its own log)" % r.returncode)
+                return [x.strip() for x in r.stdout.decode(errors="replace").splitlines() if x.strip()]
+            lines = await asyncio.get_event_loop().run_in_executor(None, run)
+            if len(lines) < 2 or not re.fullmatch(r"[1-9][0-9]{0,8}", lines[-1]):
+                raise Refused("pr_failed", "the pull request command did not print the fork URL and the pull request number")
+            num, fork = lines[-1], lines[-2]
+            try:
+                check_repo_url(fork)
+            except Refused:
+                raise Refused("pr_failed", "the pull request command printed no plain git URL for the fork")
+            name = fork.rstrip("/").rsplit("/", 1)[-1][:-4] if fork.endswith(".git") else ""
+            # the fork goes when the master says it has the change (notice repo_received), as a result repo did
+            self.st.setdefault("result_repos", {})[tid] = {"name": name, "bare": "", "url": fork, "host": True,
+                                                           "pr": int(num), "at": now()}
+        elif url.startswith(("/", "file://", "git://")):              # the lab: a local master repo, or one that a
+            path = url[len("file://"):] if url.startswith("file://") else url   # git daemon serves with receive-pack on
+            if not url.startswith("git://") and not os.path.isdir(path):
+                raise Refused("pr_failed", "the master's temp repo is not reachable as a local repository here")
+            for attempt in range(5):                                  # two clients may take the same number at once
+                refs = await self.git(repo, "ls-remote", url, "refs/pull/*")
+                nums = [int(m.group(1)) for m in re.finditer(r"refs/pull/([0-9]+)/head", refs)]
+                num = str(max(nums or [0]) + 1)
+                try:
+                    await self.git(repo, "push", "-q", url, "%s:refs/pull/%s/head" % (head, num))
+                    break
+                except Refused as r:
+                    if attempt == 4:
+                        raise Refused("pr_failed", "the change could not be offered to the master's repo: " + r.detail)
+                    await asyncio.sleep(0.5)
+        else:
+            raise Refused("pr_failed", "the master's temp repo is on a git host and no pull request command is set "
+                                       "(--pr-cmd, QNX_PR_CMD: examples/pr-github.sh)")
+        self.save()
+        self.log("pull request", num, "on", url, "for", tid, "after the scan (no path of the deny list, no text that "
+                 "looks like a key or a token, no link):", nbytes, "bytes of change, commit", head[:12])
+        return {"url": url, "ref": "pull/%s/head" % num, "head": head}
 
     def old_results(self):
         """The local result repos are temporary: one that is older than --result-keep-days leaves."""
@@ -1178,6 +1257,15 @@ def main():
     ap.add_argument("--publish-cmd", default="", help="the script that makes the PUBLIC repo on this node's git host (examples/publish-github.sh or your own): "
                                                       "CMD NAME BARE_REPO_PATH, prints the clone URL as its last line")
     ap.add_argument("--result-keep-days", type=float, default=7.0, help="days a local result repo is kept")
+    ap.add_argument("--reply", default=os.environ.get("QNX_REPLY", "pr") or "pr", choices=["pr", "repo"],
+                    help="(coder 1.5) pr: the change goes back as a pull request to the master's temp repo (default); "
+                         "repo: as before, in this client's own result repo")
+    ap.add_argument("--pr-cmd", default=os.environ.get("QNX_PR_CMD", ""),
+                    help="(coder 1.5) the script that opens the pull request on the git host (examples/pr-github.sh): "
+                         "CMD TASK_ID BASE_URL BASE_REF REPO HEAD; empty: the lab (a local master repo)")
+    ap.add_argument("--ready-only", type=int, choices=[0, 1], default=int(os.environ.get("QNX_READY_ONLY", "1") or 1),
+                    help="(coder 1.5) 1: answer an offer only when free, so a task is never queued on a busy client (default); "
+                         "0: answer busy as before (the broker may then queue a task here)")
     ap.add_argument("--unpublish-cmd", default=os.environ.get("QNX_UNPUBLISH_CMD", ""),
                     help="the script that removes a result repo from this node's git host once the master has it "
                          "(notice repo_received): CMD NAME URL (examples/unpublish-github.sh or your own; QNX_UNPUBLISH_CMD)")

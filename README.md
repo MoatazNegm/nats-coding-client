@@ -1,4 +1,4 @@
-# qnx-client: the client app (a contributor's worker)
+# coder-client: the coder client app (1.5.0, from the qnx-client app 1.4)
 
 A client connects to the broker with the key file it got from the user, pins the broker's certificate authority
 and the master's public key (both are inside the key file), announces its coded capabilities and repeats the
@@ -9,6 +9,25 @@ and sends signed results. A task with code (the client announces `repo`; git is 
 repo: the client clones it at the signed commit, its runner works in it, the client scans the change and publishes it
 as ONE commit in its OWN public result repo, and returns only that repo's name. This app is the `nats-role-client` skill (commit in `docs/SKILL-COMMIT`, full text in
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
+
+
+## The coder rules (coder client 1.5.0)
+
+- **Only a free client competes.** The broker offers each task of the coder master to every capable client. This
+  client answers an offer only when it is free (nothing runs, nothing waits, no other offer in hand); the first free
+  client that answers wins the task. A busy client does not answer at all (`QNX_READY_ONLY=1`, the default), so the
+  broker never queues a task on it; when no client is free the task waits at the broker, and this client announces
+  itself at once when it has finished a task, so a waiting task is offered again straight away. `QNX_READY_ONLY=0`
+  answers `busy` as the qnx-client app did.
+- **The answer is a pull request** (`QNX_REPLY=pr`, the default) to the master's temp repo. On GitHub
+  `QNX_PR_CMD=examples/pr-github.sh` forks the temp repo into this node's account (its own token file
+  `QNX_GIT_TOKEN_FILE`, mode 600), pushes the one result commit as a branch of the fork and opens the pull request;
+  the fork is removed by `QNX_UNPUBLISH_CMD` when the master says it has the change. In the lab (no `QNX_PR_CMD`, the
+  master's temp repo a local path or a `git daemon` with receive-pack) the commit is pushed as `refs/pull/N/head`.
+  The signed result names only `{url: the master's temp repo, ref: pull/N/head, head: COMMIT}`. `QNX_REPLY=repo`
+  publishes this client's own result repo as before.
+- **New release hash.** `tools/client.py` changed, so the release hash in a contributor's key file must be the coder
+  client's: `./install.sh` prints it (or `python3 tools/client.py release-hash`).
 
 ## Quick start A: container (the lab does exactly this, see `../README.md`)
 

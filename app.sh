@@ -16,6 +16,7 @@
 cd "$(dirname "$0")" && . scripts/common.sh
 need QNX_KEY_FILE QNX_STATE_DIR QNX_CAPS
 APP_ROLE=client
+APP_NAME=coder-client        # the coder client app (1.5.0); the role stays client for the broker
 APP_STATE="$QNX_STATE_DIR"
 APP_LOGS=("$QNX_STATE_DIR/client.log" "$QNX_STATE_DIR/client.out")
 APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT"
