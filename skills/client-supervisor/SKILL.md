@@ -113,7 +113,7 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 | Notice | Do |
 |---|---|
 | `go` | The gate hands the task over (`handoff.json`); start the work (section 4) from that. |
-| `answered` | Read the answer (section 6), give it to the coder. |
+| `answered` | Recorded only. The answer comes as the next round's task (section 6). |
 | `reject` | `./app.sh records failure --slice S --step K --model M --effort E --cause CODE`, then `./app.sh status T ack:reject`. If the slice comes back, `records seen` puts you one step up. |
 | `warn_loop` | `./app.sh records event --kind warn_loop --slice S`. The master drops you if the next hour shows no real progress: judge whether the looping subagent must be replaced (one step up). |
 | `drop` | The client has stopped the gate. Stop. End every subagent. `./app.sh records bar --slice S`. Never take that slice again (the program already refuses it). Write no answer file. |
@@ -128,8 +128,10 @@ The master's user decides; the slice is not handed back.
 
 1. Post the question as a comment on the temp repo (your own git host step; neutral words only, no names).
 2. `./app.sh records event --kind ask --slice S --code ask:N`, then `./app.sh status T ask:N` (N = 1..5).
-3. On `answered`: read the answer in the slice's `TASK.md` on the temp repo (fetch it; do not move your work's base).
-4. Still unclear after 5 rounds: end the subagents, `./app.sh records bar --slice S`,
+3. Stop there. The master answers in a new commit of `TASK.md` on the same temp repo, withdraws this round (no
+   failure counted) and offers the next round (`<slice>-r<N+1>`) with that commit as its base. Whoever takes it
+   reads the answer in `TASK.md` at `BASE`. The withdraw ends this run as usual (section 5).
+4. Still unclear in round 5 (the task id ends in `-r5`): end the subagents, `./app.sh records bar --slice S`,
    `./app.sh records done --slice S --outcome dropped_ambiguous`, then give up with `drop:ambiguous` (section 4,
    step 7: `giveup.json`; the gate sends the status).
 

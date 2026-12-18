@@ -19,7 +19,7 @@ case "$1" in
     if alive "$pidf"; then runs_already ""; finish start; fi
     mkdir -p "$QNX_STATE_DIR" && chmod 700 "$QNX_STATE_DIR"
     args=(run --key-file "$QNX_KEY_FILE" --state-dir "$QNX_STATE_DIR" --caps "$QNX_CAPS" --runner "${QNX_RUNNER:-$PY $SKILL_DIR/tools/sample_runner.py}"
-          --announce-interval "${QNX_ANNOUNCE_INTERVAL:-60}" --session-wait "${QNX_SESSION_WAIT:-300}" --task-timeout "${QNX_TASK_TIMEOUT:-3600}"
+          --announce-interval "${QNX_ANNOUNCE_INTERVAL:-60}" --session-wait "${QNX_SESSION_WAIT:-300}" --task-timeout "${QNX_TASK_TIMEOUT:-21600}"
           --offer-hold "${QNX_OFFER_HOLD:-10}" --patch-max-mb "${QNX_PATCH_MAX_MB:-8}" --fixer "${QNX_FIXER:-auto}" --fix-owner "${QNX_FIX_OWNER:-}" --fix-host "${QNX_FIX_HOST:-github.com}"
           --repo-allow "${QNX_REPO_ALLOW:-https://,ssh://,git://}" --result-root "${QNX_RESULT_ROOT:-}" --result-url-base "${QNX_RESULT_URL_BASE:-}"
           --publish-cmd "${QNX_PUBLISH_CMD:-}" --unpublish-cmd "${QNX_UNPUBLISH_CMD:-}" --result-keep-days "${QNX_RESULT_KEEP_DAYS:-7}" --runner-env "${QNX_RUNNER_ENV:-}"
