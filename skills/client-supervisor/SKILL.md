@@ -33,6 +33,14 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   of yours, your operator, company, model provider or host, and no URL other than the temp repo's. Codes only
   through the broker; never `./app.sh progress` free text.
 - **Never drop work because the master is silent** (§13.4).
+- **Update your own skill once a day** (and when you start): `./app.sh skill-update`. It takes ONLY this skill's
+  folder from the repo's branch, never the client program (its release hash and the key file stay as they are).
+  `UP_TO_DATE`: nothing. `UPDATED ... diff=FILE`: read FILE (the whole change), then re-read this file and every
+  changed card, and from then on follow the rules as they now stand: new rules apply, changed rules replace the old
+  ones, removed rules no longer hold. Tell each running subagent whose card changed: "Re-read your rules card now."
+  Record `./app.sh records event --kind skill_update --code <the new commit, 12 characters>`. `SKIPPED NAME CODE`:
+  keep the rules you have and record `--kind skill_update_skipped --code CODE` (`needs_app`: the operator updates
+  the client program first; `local_changes`: someone edited the folder here). Never edit the skill folder yourself.
 
 ## 1. Set-up (once, by the operator; check it)
 

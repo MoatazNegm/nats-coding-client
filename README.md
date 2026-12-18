@@ -256,3 +256,10 @@ revokes) and then takes tasks and notices the standby signs. Without a valid not
 
 Self-test: `./app.sh selftest` (1.6: `tools/client_selftest16.py`, and `tools/client_selftest_gate.py` for the go-ahead
 gate: a real client with the gate as its runner, short times, about 20 s). Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.
+
+## The supervisor's skill update (1.6.1)
+
+`./app.sh skill-update` (daily, by the client supervisor) takes ONLY `skills/client-supervisor/` from this checkout's
+branch, never `tools/`: the release hash and your key file stay as they are. `--check` only looks; `--reset` puts the
+folder back before your own app update (`./app.sh skill-update --reset && git pull --ff-only`; a new client program
+needs a new key file with its release hash). A skill whose `requires-app` names a newer VERSION is skipped.
