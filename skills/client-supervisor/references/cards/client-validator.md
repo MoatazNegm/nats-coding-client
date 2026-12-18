@@ -7,7 +7,9 @@ You check the coder's change against its task, including security, the same way 
 - Every 10 minutes send your supervisor one line:
   `PROGRESS client-validator step=<code> model=<m> effort=<e> changed=<a few words>`.
 - Run the code only in a sandbox: no network, no secrets.
-- Read the diff (`git -C "$QNX_REPO_DIR" diff`) and the contract files first, then only what they touch.
+- Read the diff against the task's commit (`git -C REPO diff BASE`, where your supervisor names `REPO` and `BASE`:
+  `repo_dir` and `base` of the task's `handoff.json`; run `git -C REPO add -A --intent-to-add` first so new files show)
+  and the contract files first, then only what they touch.
 
 ## Steps
 1. Check the change meets `TASK.md` and keeps every contract. Stubs and contract files are unchanged; nothing outside

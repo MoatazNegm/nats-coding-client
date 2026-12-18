@@ -34,6 +34,12 @@ notices       (coder 1.6) notices [TASK_ID] [--last N]: the master's notices thi
               line each (notices/<task>.jsonl, notices/_master.jsonl for alive)
 health        (coder 1.6) one JSON line: client_running, connected, registered, last_alive_ago_s, master_down (no
               alive for 65 minutes), broker_down (not connected or not registered for 5 minutes)
+(coder 1.6, the go-ahead gate) A runner may END a task with NO result: it writes tasks/<id>/refused.json {"code": C}
+(C one of claim_timeout, exhausted, drop:ambiguous, barred: REFUSALS) and exits 0. Nothing is published and nothing is
+sent: the task is done here with the outcome "refused", as a withdrawn one (no failure counts at the master; the
+runner has sent the status that says why). tools/supervisor_runner.py is that runner: it claims, waits for the master's
+`go`, hands the task to the client supervisor and returns its answer. The runner gets QNX_TASK_TIMEOUT (seconds, the
+hard limit after which this client stops it) and, when set, QNX_SUPERVISOR_CMD.
 release-hash  print the sha256 of this client program's release (the user puts it into key files)
 (1.3.0, the size rule) A task file larger than 50 KiB does not come through the broker: the signed task names a files
 repo (files_repo {url, ref, files}); the client fetches it like a task's temp repo (the same allow list, git without
@@ -86,6 +92,10 @@ ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a direc
 # QNX_REPO_* values of its task, and the names the operator lists himself (--runner-env, QNX_RUNNER_ENV).
 RUNNER_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
+RUNNER_PASS = ("QNX_SUPERVISOR_CMD",)     # (coder 1.6) the operator's own settings for the shipped gate runner
+# (coder 1.6) the codes with which a runner ends a task with NO result (tasks/<id>/refused.json): each is a refusal
+# that counts as no failure, never a verdict on work (plan 13.1: claim_timeout; section 7: exhausted, drop:ambiguous)
+REFUSALS = ("claim_timeout", "exhausted", "drop:ambiguous", "barred")
 SECRET_NAME_RE = re.compile(r"(?i)token|secret|passw|credential|private|api_?key|_key$|^key|auth|seed|cookie")
 
 def runner_env_names(text):
@@ -174,6 +184,16 @@ def check_status_code(c):
         raise Refused("bad_status_code", "one of claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, "
                                          "claim_timeout, p:ROLE:mN:eN:STEP:aN")
     return c
+
+
+def runner_refusal(td):
+    """(coder 1.6) The code of tasks/<id>/refused.json when the runner ended the task with a refusal (REFUSALS), else
+    None. A file that does not parse, or names another code, is no refusal (the runner's result counts as before)."""
+    try:
+        r = read_json(os.path.join(td, "refused.json"))
+    except (OSError, ValueError):
+        return None
+    return r["code"] if isinstance(r, dict) and r.get("code") in REFUSALS else None
 
 
 def check_new_notice(d):
@@ -689,9 +709,10 @@ class Client:
         except Exception:
             pass
         self.log("task started", tid)
-        env = {k: os.environ[k] for k in RUNNER_ENV + tuple(self.runner_names) if k in os.environ}
-        env.update(QNX_TASK_ID=tid, QNX_TASK_DIR=self.p("tasks", tid))       # a minimal environment, see RUNNER_ENV
-        server, res = None, None
+        env = {k: os.environ[k] for k in RUNNER_ENV + RUNNER_PASS + tuple(self.runner_names) if k in os.environ}
+        env.update(QNX_TASK_ID=tid, QNX_TASK_DIR=self.p("tasks", tid),        # a minimal environment, see RUNNER_ENV
+                   QNX_TASK_TIMEOUT="%g" % self.a.task_timeout)            # (1.6) the limit after which it is stopped
+        server, res, refusal = None, None, None
         bref, repo, patch, ran = task.get("repo"), None, None, False
         if task.get("files_repo") and tid not in self.cancelled and res is None:   # (1.3.0) the task's large files
             try:
@@ -735,8 +756,9 @@ class Client:
             try:
                 self.proc = await asyncio.create_subprocess_exec(*(shlex.split(self.a.runner) + [self.p("tasks", tid)]), env=env)
                 rc = await asyncio.wait_for(self.proc.wait(), self.a.task_timeout)
-                r = read_json(rf) if rc == 0 else None
-                ran = rc == 0
+                refusal = runner_refusal(self.p("tasks", tid)) if rc == 0 else None   # (1.6) ended with no result
+                r = read_json(rf) if rc == 0 and not refusal else None
+                ran = rc == 0 and not refusal
                 res = (r["outcome"], r.get("steps", []), r.get("findings", [])) if isinstance(r, dict) and "outcome" in r \
                     else ("error", [], [{"code": "runner_failed"}])
             except asyncio.TimeoutError:
@@ -760,6 +782,10 @@ class Client:
         if tid in self.cancelled:                                           # withdrawn by the master: no result
             self.cancelled.discard(tid)
             self.st["done"][tid] = {"at": now(), "outcome": "withdrawn"}
+            return
+        if refusal:                                                         # (1.6) the runner refused it: no result,
+            self.st["done"][tid] = {"at": now(), "outcome": "refused", "code": refusal}   # no failure, free again
+            self.log("task refused by the runner", tid, refusal, "(no result is sent; the runner sent the status)")
             return
         try:
             result = fit_result(tid, task["task_hash"], *res, repo=patch,   # coded fields only, or refused here;
@@ -1367,25 +1393,38 @@ def ask_client(a):
                "owner": a.owner}
     if not pid_running(os.path.join(sd, "client.pid")):
         die("the client does not run (./app.sh start): nothing was sent", 3)
+    answered, rc, msg = ask_running(sd, req)
+    if not answered:
+        die(msg, 3)
+    print(msg)
+    sys.exit(rc)
+
+
+def ask_running(sd, req, wait=40):
+    """A request file for the RUNNING client (<state dir>/requests), then its answer: (answered, rc, msg) with rc 0 done,
+    2 refused, 3 not sent (send it again). (coder 1.6) The gate runner, a child of the running client, sends its
+    statuses this same way."""
     rd = os.path.join(sd, "requests")
     os.makedirs(rd, mode=0o700, exist_ok=True)
     rid = "%d-%s" % (time.time(), secrets.token_hex(6))
     req_p, ans_p = os.path.join(rd, rid + ".req.json"), os.path.join(rd, rid + ".ans.json")
     write_json(req_p, req)
-    end = time.time() + 40
+    end = time.time() + wait
     while time.time() < end and not os.path.exists(ans_p):
         time.sleep(0.2)
-    ans = read_json(ans_p)
+    try:
+        ans = read_json(ans_p)
+    except ValueError:
+        ans = None
     if not ans:
         try:
             os.remove(req_p)
-            die("the running client did not take the request within 40 s: nothing was sent", 3)
+            return False, 3, "the running client did not take the request within %g s: nothing was sent" % wait
         except OSError:
-            die("the running client took the request but did not answer within 40 s (see ./app.sh logs)", 3)
+            return False, 3, "the running client took the request but did not answer within %g s (see ./app.sh logs)" % wait
     os.remove(ans_p)
-    print(ans.get("msg", ""))
     rc = ans.get("rc")                                          # (1.6) status: 3 = not sent, send it again
-    sys.exit(0 if ans.get("ok") else rc if rc in (2, 3) else 2)
+    return True, (0 if ans.get("ok") else rc if rc in (2, 3) else 2), ans.get("msg", "")
 
 
 def notice_line(env):

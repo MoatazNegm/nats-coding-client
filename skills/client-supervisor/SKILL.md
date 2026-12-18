@@ -2,8 +2,8 @@
 name: client-supervisor
 description: >
   Be the CLIENT SUPERVISOR, the AI agent behind a coder client node (nats-coding-client 1.6): take a coding task
-  (one slice) that the client won from the coder master, claim it, wait for the master's go-ahead, start the coder
-  and client validator subagents, climb the escalation ladder on retries, report progress to the master, and
+  (one slice) that the gate runner hands over after the master's go-ahead (handoff.json), start the coder and
+  client validator subagents, climb the escalation ladder on retries, report progress to the master, and
   hand the finished change to the client program, which scans it and opens the pull request. Use this skill when
   this node has a coder task, a notice from the master (go, reject, answered, drop, warn_loop), a question about
   its task, or when asked how its coding work stands. Do NOT use it to install, start or repair the client
@@ -36,11 +36,13 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 
 ## 1. Set-up (once, by the operator; check it)
 
-- `QNX_RUNNER` = the operator's hand-off that gives each task to you. The client program clones the temp repo into
-  `<state>/tasks/<T>/repo` (`QNX_REPO_DIR`) and runs the runner; when the runner ends with exit 0 and
-  `<state>/tasks/<T>/result.json` = `{"outcome": "pass", "steps": [], "findings": []}`, the client program runs the
-  secret scan and opens the pull request itself (`QNX_PR_CMD`). `QNX_FIXER=off`, so every task goes to the runner.
-- `QNX_TASK_TIMEOUT=21600`: the 6-hour limit of one task (§5.2).
+- `QNX_RUNNER="python3 tools/supervisor_runner.py"`: the shipped **go-ahead gate**. For each task the client program
+  clones the temp repo into `<state>/tasks/<T>/repo` and starts the gate, which checks the slice in your records,
+  claims the task and waits for the master's `go` (section 3). **Only then** it hands the task to you:
+  `<state>/tasks/<T>/handoff.json`. `QNX_FIXER=off`, so every task goes to the gate.
+- `QNX_TASK_TIMEOUT=21600`: the 6-hour limit of one task (§5.2, §14.1). The gate gets it too.
+- `QNX_SUPERVISOR_CMD` (optional): the operator's command that wakes you when a task is handed over
+  (`CMD TASK_ID HANDOFF_PATH`). Without it you find `handoff.json` yourself in your main loop.
 - The ladder (§8): number your models 1..n (cheapest first) and each model's efforts 1..n. Attempt 1 = start model,
   start effort; each retry one effort up; past the top effort, the next model at its start effort; up to the top
   model at its highest effort. Many models do well at medium effort: pick the start that suits yours.
@@ -49,61 +51,73 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 
 1. `./app.sh health`. `broker_down` true: tell your operator once "broker unreachable". `master_down` true (no `alive`
    for 65 minutes): tell your operator once "master down". Keep working either way.
-2. `./app.sh queue` for a new task; `./app.sh notices T` for new notices on your task (section 5).
+2. Look for a new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
+   `./app.sh notices T` for new notices on your task (section 5).
 3. Collect your subagents' 10-minute lines. Two missed lines (20 minutes) = stalled: end it,
    `./app.sh records event --kind stall --slice S --code ROLE`, and start a new one one step up the ladder (§5.1).
 4. Write one line to your operator log: each running subagent with role, step, model and effort.
 5. Every 30 minutes, for each running subagent: `./app.sh status T p:ROLE:mN:eN:STEP:aN` (e.g. `p:coder:m2:e3:fix:a4`).
 
-## 3. A new task: check, claim, go-ahead (§7, §13.1)
+## 3. A new task: the gate claims, you get the hand-over (§7, §13.1)
 
-1. `./app.sh records seen --slice S`:
-   - `new`: take it at the ladder's step 1. `failed`: take it at `next_step`.
-   - `exhausted`, or `next_step` past the top of your ladder: `./app.sh records exhausted --slice S`,
-     `./app.sh status T exhausted`; start no coder and wait for the master's `withdraw`.
-   - `barred`: the client program refuses it (`barred`); do nothing.
-   - `working`: you were working on it before a restart; carry on where your records stop.
-2. `./app.sh records event --kind claim --slice S`, then `./app.sh status T claim`. Start no coder.
-3. Wait for `<state>/tasks/<T>/go.json` (`./app.sh notices T` shows `go`):
-   - While `alive` arrives (`health`: `master_down` false) and no `go`: `./app.sh status T claim` again every 10
-     minutes. After 30 minutes: `./app.sh records event --kind claim_timeout --slice S`,
-     `./app.sh status T claim_timeout` (no failure), and wait for the `withdraw` that frees you.
-   - While the master is down: keep waiting; the 6-hour limit ends it at the latest.
+**You do not claim and you do not wait for `go`: the gate does.** You never send `claim` or `claim_timeout`. What the
+gate does for each task, so you can read your records and `./app.sh notices T`:
+- `records seen`: `exhausted` -> it sends `exhausted` and ends the task with no result; `barred` -> it ends it.
+- It records `claim` (`records event --kind claim`) and sends the status `claim`; again every 10 minutes while the
+  master is up. 30 minutes with no `go`: it records and sends `claim_timeout` and ends the task with no result (no
+  failure). While the master is down it waits up to the 6-hour limit. A `withdraw` or `drop` stops it at once.
+- On `go` it records `handoff` and writes `<state>/tasks/<T>/handoff.json`:
+  `{"task_id": T, "slice": S, "round": N, "repo_dir": REPO, "base": BASE, "go_at": time, "task_dir": DIR,
+  "run": "<8 hex>", "deadline": time, "seen": {"status", "next_step", "last_model", "last_effort"}}`.
+
+When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
+1. Read it. `run` new to you = a new hand-over. The same `T` with a new `run` means the client restarted: the repo was
+   cloned afresh, so earlier work in it is gone; start again from your records.
+2. Take the step from `seen`: `new` -> the ladder's step 1; `failed` -> `next_step`; `working` -> where your records
+   stop (a restart). `next_step` past the top of your ladder: `./app.sh records exhausted --slice S`, then give up
+   with `exhausted` (section 4, step 7).
+3. Do the work (section 4) in `REPO` (`repo_dir`) before `deadline`. Give the coder and the validator `REPO` and
+   `BASE`.
 
 ## 4. The work (§7)
 
-1. Read `TASK.md` at the top of `$QNX_REPO_DIR`. Unclear? Ask (section 6).
+1. Read `TASK.md` at the top of `REPO`. Unclear? Ask (section 6).
 2. `./app.sh records attempt --slice S --round N --model M --effort E --step K`, then start the **coder** (card
-   `coder.md`) in `$QNX_REPO_DIR` at that model and effort.
+   `coder.md`) in `REPO` at that model and effort.
 3. Coder done: `./app.sh records event --kind validator_start --slice S --note "mN eN"`, then start the **client
    validator** (card `client-validator.md`), a different agent with a fresh context.
 4. The validator's verdict:
    - **A critical bug or more than 3 non-critical**: reject.
      `./app.sh records failure --slice S --step K --model M --effort E --cause CODE`; end that coder; record the next
-     attempt one step up and start a new coder. Past the top of the ladder: `./app.sh records exhausted --slice S`,
-     `./app.sh status T exhausted`, end the subagents.
+     attempt one step up and start a new coder. Past the top of the ladder: end the subagents,
+     `./app.sh records exhausted --slice S`, and give up with `exhausted` (step 7).
    - **3 or fewer non-critical**: the **same coder**, kept waiting with its context, fixes them; the validator checks
      again.
    - **No bug**: go on.
-5. Before the pull request: `git -C "$QNX_REPO_DIR" status --porcelain` may name only files that `TASK.md` lets the
+5. Before the pull request: `git -C REPO status --porcelain` may name only files that `TASK.md` lets the
    coder change (no stub, no contract file, nothing outside the slice). The secret scan is run by the client program
    before it publishes anything.
-6. Hand over: write `result.json` (section 1) so the runner ends with exit 0; the client program opens the pull
-   request on the master's temp repo and sends the signed result. Then
-   `./app.sh records done --slice S --outcome pr_sent`.
-7. A `received` notice (`tasks/<T>/received.json`) means the master has it. `alive`-driven re-sending of a result
+6. **Answer the gate: the finished change.** `./app.sh records done --slice S --outcome pr_sent`, then write
+   `<task_dir>/result.json` = `{"outcome": "pass", "steps": [], "findings": []}`, whole: write `result.json.tmp`, then
+   rename it. The gate ends with exit 0; the client program scans the change, opens the pull request on the master's
+   temp repo and sends the signed result. Only `pass` hands over a change; any other content ends the task as
+   `runner_failed` with nothing published.
+7. **Answer the gate: giving up.** Exhausted (step 2 or 4) or still unclear after 5 questions (section 6): write
+   `<task_dir>/giveup.json` = `{"code": "exhausted"}` or `{"code": "drop:ambiguous"}`, whole (`.tmp`, then rename).
+   The gate records it, sends that status (you do not send it yourself) and ends the task with no result.
+8. A `received` notice (`tasks/<T>/received.json`) means the master has it. `alive`-driven re-sending of a result
    with no `received`, and deleting the result repo on `repo_received`, are the client program's job.
 
 ## 5. Notices from the master
 
 | Notice | Do |
 |---|---|
-| `go` | Start the work (section 4). |
+| `go` | The gate hands the task over (`handoff.json`); start the work (section 4) from that. |
 | `answered` | Read the answer (section 6), give it to the coder. |
 | `reject` | `./app.sh records failure --slice S --step K --model M --effort E --cause CODE`, then `./app.sh status T ack:reject`. If the slice comes back, `records seen` puts you one step up. |
 | `warn_loop` | `./app.sh records event --kind warn_loop --slice S`. The master drops you if the next hour shows no real progress: judge whether the looping subagent must be replaced (one step up). |
-| `drop` | Stop. End every subagent. `./app.sh records bar --slice S`. Never take that slice again (the program already refuses it). |
-| `withdraw` | Not your task (any more): end every subagent; `./app.sh records event --kind withdrawn --slice S`. |
+| `drop` | The client has stopped the gate. Stop. End every subagent. `./app.sh records bar --slice S`. Never take that slice again (the program already refuses it). Write no answer file. |
+| `withdraw` | The client has stopped the gate. Not your task (any more): end every subagent; `./app.sh records event --kind withdrawn --slice S`. Write no answer file. |
 | `progress_ask` | Send each running subagent's `p:` status again at once. |
 
 **Appeal** (§5.2): dropped for missed reports or looping by a cause out of your hands (`power`, `network`,
@@ -116,7 +130,8 @@ The master's user decides; the slice is not handed back.
 2. `./app.sh records event --kind ask --slice S --code ask:N`, then `./app.sh status T ask:N` (N = 1..5).
 3. On `answered`: read the answer in the slice's `TASK.md` on the temp repo (fetch it; do not move your work's base).
 4. Still unclear after 5 rounds: end the subagents, `./app.sh records bar --slice S`,
-   `./app.sh records done --slice S --outcome dropped_ambiguous`, `./app.sh status T drop:ambiguous`.
+   `./app.sh records done --slice S --outcome dropped_ambiguous`, then give up with `drop:ambiguous` (section 4,
+   step 7: `giveup.json`; the gate sends the status).
 
 A question pauses the master's silence and looping clocks. The master answers within 2 hours or withdraws the task
 with no failure counted.
@@ -125,7 +140,9 @@ with no failure counted.
 
 | Wait | Limit | Then |
 |---|---|---|
-| `claim` with no `go`, while `alive` arrives | 30 min | `claim_timeout`, no failure. |
+| `claim` with no `go`, while `alive` arrives | 30 min | The gate sends `claim_timeout`; no failure; no hand-over. |
+| `claim` with no `go` while the master is down | 6 hours | The gate keeps waiting; the limit ends it as `claim_timeout`. |
+| Your answer after the hand-over | 6 hours (`deadline`) | The client stops the gate (`runner_timeout`). |
 | `go` while the master is down | 6 hours | Keep the task until the limit ends the run. |
 | Broker not connected or not registered | 5 min | Tell your operator once; keep working. |
 | No `alive` | 65 min | Master down: tell your operator once; finish the task, keep the result. |

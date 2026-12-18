@@ -276,6 +276,7 @@ task the standby signed. Code: `tools/client_dr.py`. Sheets: `C17`. Protocol: `r
 |---|---|
 | `tools/client.py` | the client: `run`, `check`, `queue`, `release-hash` |
 | `tools/sample_runner.py` | a lab runner that shows the runner contract |
+| `tools/supervisor_runner.py` | (coder 1.6) the go-ahead gate: as `QNX_RUNNER` it claims a task, waits for the master's `go` and only then hands the task to the client supervisor (`tasks/<id>/handoff.json`), whose `result.json` or `giveup.json` it returns (README "Coder client 1.6.0") |
 | `examples/publish-github.sh` | ready publish command for a real git host (phase A2): makes the PUBLIC result repo on GitHub with the token from `QNX_GIT_TOKEN_FILE` (mode 600), pushes, prints the clone URL (section 6a). The same file as in the master skill |
 | `examples/unpublish-github.sh` | removes a temp repo (`r-<32 hex>`) from the git host again: `examples/unpublish-github.sh NAME URL`, by hand |
 | `tools/qnx_common.py` | shared library (same file in the three skills): NKeys, signed envelope, replay guard, coded-field checks, subjects, TLS-pinned connect |

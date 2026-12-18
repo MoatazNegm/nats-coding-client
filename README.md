@@ -53,7 +53,27 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 - The client announces `coder-1.6`. **New release hash**: `tools/client.py` changed and `tools/client_records.py`
   and `tools/client_selftest16.py` are new, so the release hash is new: a key file that names the 1.5.0 hash
   (`client_release_sha256`) is refused (`release_mismatch`) until the user puts the 1.6.0 hash into it
-  (`./install.sh` prints it, or `python3 tools/client.py release-hash`).
+  (`./install.sh` prints it, or `python3 tools/client.py release-hash`). The go-ahead gate below changed
+  `tools/client.py` again and added `tools/supervisor_runner.py` and `tools/client_selftest_gate.py`: the 1.6.0 hash is
+  the one `release-hash` prints for this release, not one taken before the gate.
+- **The go-ahead gate** (`tools/supervisor_runner.py`): no coder starts before the master's `go`. Set
+  `QNX_RUNNER="python3 tools/supervisor_runner.py"`, `QNX_FIXER=off`, `QNX_TASK_TIMEOUT=21600` (6 hours) and, if you
+  like, `QNX_SUPERVISOR_CMD` (your command that wakes the supervisor: `CMD TASK_ID HANDOFF_PATH`; the client hands it
+  to the runner; never required). For each task the gate checks the slice in the records (`exhausted`: the status
+  `exhausted`, no claim), records `claim` and sends the status `claim` (the request files of `./app.sh status`), and
+  waits for `tasks/<id>/go.json`: `claim` again every 10 minutes while the master is up; 30 minutes with no go:
+  `claim_timeout` (recorded, sent) and the task ends with NO result, which counts as no failure; while the master is
+  down (`health`: no `alive` for 65 minutes) it waits up to the hard limit, and when the master is back it claims again
+  at once and the 30 minutes start again. A withdraw or drop makes the client stop it at once. On go it writes
+  `tasks/<id>/handoff.json` `{task_id, slice, round, repo_dir, base, go_at, task_dir, run, deadline, seen}`, runs
+  `QNX_SUPERVISOR_CMD` and waits for the supervisor's answer in the task directory: `result.json`
+  `{"outcome": "pass", "steps": [], "findings": []}` (the client then scans the change and opens the pull request, as
+  for any runner) or `giveup.json` `{"code": "exhausted" | "drop:ambiguous"}` (that status is sent; no result). Any
+  other answer: `runner_failed`, nothing published. A run after a restart with `go.json` there claims no more and
+  hands over afresh (stale `handoff.json`, `result.json`, `giveup.json` are removed: the repo is cloned anew).
+  The client side: a runner may end a task with no result by `tasks/<id>/refused.json {"code": C}` and exit 0
+  (C: `claim_timeout`, `exhausted`, `drop:ambiguous`, `barred`); the task is then done as `refused`, nothing is sent
+  or published. The runner gets `QNX_TASK_TIMEOUT` and, when set, `QNX_SUPERVISOR_CMD`. Its log: `tasks/<id>/runner.log`.
 - **Supervisor skill**: the AI agent behind this node follows `skills/client-supervisor/SKILL.md` (its subagents' rules cards in `references/cards/`; documents only, the release hash is unchanged).
 
 ## Quick start A: container (the lab does exactly this, see `../README.md`)
@@ -175,6 +195,7 @@ Empty = the sample runner. The runner gets a MINIMAL environment: PATH, HOME, LA
 in `client.log` (sheets E1). LAB ONLY: `tools/lab_runner.py` reads its switch files at each task from
 `QNX_STATE_DIR` (the lab names it in `QNX_RUNNER_ENV`): `lab-sleep` (seconds per task), `lab-outcome`, `lab-edit`,
 `lab-no-edit`, `lab-big`, `lab-link`, so a lab can make a client busy or change its work without a restart.
+(coder 1.6) The coder runner is `tools/supervisor_runner.py`, the go-ahead gate in front of the client supervisor (above).
 
 ## Size rule (1.3.0)
 
@@ -215,4 +236,5 @@ revokes) and then takes tasks and notices the standby signs. Without a valid not
 
 ## Tests
 
-Self-test: `./app.sh selftest`. Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.
+Self-test: `./app.sh selftest` (1.6: `tools/client_selftest16.py`, and `tools/client_selftest_gate.py` for the go-ahead
+gate: a real client with the gate as its runner, short times, about 20 s). Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.

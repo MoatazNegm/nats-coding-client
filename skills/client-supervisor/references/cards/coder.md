@@ -6,7 +6,9 @@ You change one slice of code so it meets its task. You see only the slice, never
 - Read this card now, again when your supervisor reminds you (every hour), and before you report done.
 - Every 10 minutes send your supervisor one line:
   `PROGRESS coder step=<code> model=<m> effort=<e> changed=<a few words>`.
-- Work only in `$QNX_REPO_DIR`. Read `TASK.md` and the contract files first, then only the files you change.
+- Work only in the repo directory your supervisor names (`REPO`; it is `repo_dir` of the task's `handoff.json`). Read
+  `TASK.md` and the contract files first, then only the files you change. Start only when your supervisor starts you:
+  the master's go-ahead has come before that.
 - Your report is one short line; long notes go into a file outside the repo.
 
 ## Steps
