@@ -41,7 +41,7 @@ sent: the task is done here with the outcome "refused", as a withdrawn one (no f
 runner has sent the status that says why). tools/supervisor_runner.py is that runner: it claims, waits for the master's
 `go`, hands the task to the client supervisor and returns its answer. The runner gets QNX_TASK_TIMEOUT (seconds, the
 hard limit after which this client stops it) and, when set, QNX_SUPERVISOR_CMD.
-release-hash  print the sha256 of this client program's release (the user puts it into key files)
+release-hash  print the sha256 of this client program's release (1.6.1: the master checks it, never the key file)
 (1.3.0, the size rule) A task file larger than 50 KiB does not come through the broker: the signed task names a files
 repo (files_repo {url, ref, files}); the client fetches it like a task's temp repo (the same allow list, git without
 any credential), checks every file's size and sha256, puts the files beside the inline task files (tasks/<id>/files)
@@ -75,7 +75,7 @@ CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4):
 # (coder 1.6) the master's notices of plan sections 5, 12 and 13. Each one carries only {to, type, task_id} and, for
 # some, one short code (code); `alive` names no task (task_id ""). They are recorded (notices/<task>.jsonl) for the
 # client supervisor, who acts on them: go, reject, answered, warn_loop are only recorded here.
-NOTICE_NEW = ("alive", "received", "go", "reject", "answered", "drop", "warn_loop", "done_ask")
+NOTICE_NEW = ("alive", "received", "go", "reject", "answered", "drop", "warn_loop", "done_ask", "update")
 DONE_ASK_RE = re.compile(r"^[1-5]$")        # (1.6.0) done_ask: the master's ask number for the done stats, 1..5
 NOTICE_FIELDS = {"to", "type", "task_id", "code"}
 MASTER_FILE = "_master"                      # notices/_master.jsonl: notices that name no task (alive)
@@ -114,6 +114,11 @@ def runner_env_names(text):
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXER_MODES = ("auto", "all", "off")   # which tasks wait for a fixer's result instead of the runner (--fixer, QNX_FIXER)
 
+def announce_version():
+    """(1.6.1) The announce's client_version: CLIENT_VERSION and the first 32 hex characters of the release hash
+    (the broker's code field allows [A-Za-z0-9_.:-], 64 at most; it passes it to the master unchanged)."""
+    return "%s:%s" % (CLIENT_VERSION, release_hash()[:32])
+
 def release_hash():
     h = hashlib.sha256()
     for p in sorted(glob.glob(os.path.join(HERE, "*.py"))):
@@ -121,7 +126,11 @@ def release_hash():
     return h.hexdigest()
 
 def load_key_file(path, release_check=True):
-    """The key file from the user: seed, broker address, authority to pin, master public key."""
+    """The key file from the user: seed, broker address, authority to pin, master public key. (1.6.1) The key is the
+    client's IDENTITY only: client_release_sha256 is still read (older key files carry it) but no longer checked, so
+    an app update never needs a new key. The master checks the release instead: the announce carries it
+    (announce_version()), and a release the master does not know gets no go-ahead and an `update` notice.
+    release_check is kept for the callers and does nothing."""
     kf = loads(read_secret_file(path))                       # refuses any mode but 600
     need = {"format", "seed", "public_key", "cid", "broker_url", "ca_pem", "master_public_key",
             "client_release_sha256", "lab"}
@@ -134,8 +143,6 @@ def load_key_file(path, release_check=True):
         raise Refused("bad_key_file", "master public key")
     if not kf["broker_url"].startswith("tls://") or "BEGIN CERTIFICATE" not in kf["ca_pem"]:
         raise Refused("bad_key_file", "broker address must be tls:// and an authority must be given")
-    if release_check and kf["client_release_sha256"] and kf["client_release_sha256"] != release_hash():
-        raise Refused("release_mismatch", "this client program is not the release named in the key file")
     return kf, key
 
 
@@ -207,7 +214,7 @@ def check_new_notice(d):
     tid = d.get("task_id")
     if set(d) - NOTICE_FIELDS or not isinstance(tid, str):
         raise Refused("bad_notice")
-    if d["type"] == "alive":
+    if d["type"] in ("alive", "update"):              # (1.6.1) update: this app release is not one the master knows
         if tid != "":
             raise Refused("bad_notice")
     elif not ID_RE.fullmatch(tid) or tid == MASTER_FILE:
@@ -354,7 +361,7 @@ class Client:
         self.old_spool()
         if self.left or not self.nc.is_connected:
             return
-        d = {"capabilities": self.caps, "client_version": CLIENT_VERSION, "holding": self.holding(),
+        d = {"capabilities": self.caps, "client_version": announce_version(), "holding": self.holding(),
              "terms_sha256": self.terms}
         try:
             was = self.info.get("registered")
@@ -606,6 +613,11 @@ class Client:
             write_json(self.p("master_seen.json"), {"last_alive": now()})
             if self.resend_unreceived():                                    # results it may never have had
                 asyncio.ensure_future(self.flush_outbox())
+        elif typ == "update":                                               # (1.6.1) the master does not know this
+            write_json(self.p("update_needed.json"), {"at": now(), "release": release_hash()[:32],  # release: the
+                                                      "code": d.get("code", "")})   # supervisor updates the app
+            self.log("notice update: the master does not know this app release; the supervisor updates the app "
+                     "(./app.sh notices _master)")
         elif typ in ("received", "go"):                                     # (coder 1.6) the result reached the
             self.mark_task(tid, typ)                                        # master / the go-ahead to code
         elif typ == "drop":                                                 # (coder 1.6) never this slice again
@@ -1557,7 +1569,7 @@ def main():
                     help="the script that removes a result repo from this node's git host once the master has it "
                          "(notice repo_received): CMD NAME URL (examples/unpublish-github.sh or your own; QNX_UNPUBLISH_CMD)")
     ap.add_argument("--terms-file", help="the terms text; its sha256 is announced (acceptance, 18.3)")
-    ap.add_argument("--no-release-check", action="store_true", help="lab only: skip the release sha256 check")
+    ap.add_argument("--no-release-check", action="store_true", help="kept for older scripts: does nothing since 1.6.1")
     a = ap.parse_args()
     try:
         if a.cmd == "release-hash":

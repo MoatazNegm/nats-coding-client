@@ -33,8 +33,20 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   of yours, your operator, company, model provider or host, and no URL other than the temp repo's. Codes only
   through the broker; never `./app.sh progress` free text.
 - **Never drop work because the master is silent** (§13.4).
-- **Update your own skill once a day** (and when you start): `./app.sh skill-update`. It takes ONLY this skill's
-  folder from the repo's branch, never the client program (its release hash and the key file stay as they are).
+- **Can't start a subagent?** When you have no tool to start one, or starting one is refused, you are running as
+  a subagent yourself. Go on working and never end your own run for it: from then on every subagent becomes a
+  **helper started by your manager through files** (section 8). Everything else stays as it is.
+- **Update your skill and the client program once a day** (and when you start), and at once when the master
+  sends `update` (section 5): `./app.sh app-update`. It runs the skill update below first (its line comes first),
+  then moves the whole program to the branch's newest commit, fast forward only. The key file pins no release since
+  1.6.2, so it keeps working. `APP_UP_TO_DATE`: nothing. `APP_UPDATED OLD..NEW`: restart the client
+  (`./app.sh restart`) as soon as no coder or validator is running (after an `update` notice: at once, the master
+  gives you no go-ahead until then), and record `./app.sh records event --kind app_update --code <NEW>`.
+  `APP_SKIPPED CODE`: record `--kind app_update_skipped --code CODE` and name it in your next line. A program older
+  than 1.6.2 has no `app-update`: run `./app.sh skill-update --reset`, then `git pull --ff-only` in the program's
+  clone, then restart.
+- **The skill update** (part of the app update): `./app.sh skill-update`. It takes ONLY this skill's
+  folder from the repo's branch, never the client program.
   `UP_TO_DATE`: nothing. `UPDATED ... diff=FILE`: read FILE (the whole change), then re-read this file and every
   changed card, and from then on follow the rules as they now stand: new rules apply, changed rules replace the old
   ones, removed rules no longer hold. Tell each running subagent whose card changed: "Re-read your rules card now."
@@ -142,6 +154,7 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 | `drop` | The client has stopped the gate. Stop. End every subagent. `./app.sh records bar --slice S`. Never take that slice again (the program already refuses it). Write no answer file. |
 | `withdraw` | The client has stopped the gate. Not your task (any more): end every subagent; `./app.sh records event --kind withdrawn --slice S`. Write no answer file. |
 | `progress_ask` | Send each running subagent's `p:` status again at once. |
+| `update` (names no task) | The master does not accept this program's release: it gives you no go-ahead until you update. Run `./app.sh app-update` now and restart the client (section 0). |
 | `done_ask` (code N = 1..5) | The master has no valid done stats for T. `./app.sh records event --kind done_ask --slice S --code N`, then `./app.sh records totals --slice S` and send its `code` again: `./app.sh status T <code>` (exit 3: send again). `no_usage`: record the runs you know first (section 1). After 5 unanswered asks the master records defaults (10k tokens, 3 minutes). |
 
 **Appeal** (§5.2): dropped for missed reports or looping by a cause out of your hands (`power`, `network`,
@@ -175,3 +188,22 @@ with no failure counted.
 | A silent subagent | 20 min | Replace it one step up. |
 
 No `alive` and no offers: the master is down. `alive` with no offers: the master is up and has no work for you.
+
+## 8. Helpers through files (when you can't start subagents)
+
+Your manager (the agent that started you) starts them for you; you keep running and never end your run for this.
+Rules: `MANAGER.md` beside this file. The helpers folder is `helpers/` in your skill state folder (the set-up names its full path).
+
+1. **Ask for one:** a new folder `helpers/<ID>/` (`<ID>` = role, slice or task, a number: `coder-s-7k2q9xw4-1`).
+   Write `request.md` (write `request.md.tmp`, then rename it): the role, the full path of its rules card, the brief
+   you would have given the subagent (only the files that job needs), its model and effort, and "write everything
+   into this folder". Then record its start as for a subagent (`agent_start`).
+2. **Talk to it:** it appends its 10-minute line to `status.log`. You append lines to `inbox.md` (it reads them every
+   10 minutes and at every step), e.g. "Re-read your rules card now." or an answer.
+3. **Its end:** `result.md` (coded fields and file paths, as a subagent hands back) and then `done`. The manager
+   writes `ended` when its run is over, also when it ended without a result. Record `agent_done` as usual.
+4. **End it yourself:** create `stop`; it ends at once (the manager ends it 2 minutes later if it has not).
+5. **Stalled:** `started` and no `status.log` line for 20 minutes = stalled, as for a subagent: `stop` it and ask for
+   a new one, one step up. A `request.md` with no `started` after 10 minutes: the manager is not watching (see
+   `helpers/manager.log`); name it in your next report, as a blocked wait.
+6. Never read a helper's other files or its conversation unless you judge it stalled, as for a subagent.

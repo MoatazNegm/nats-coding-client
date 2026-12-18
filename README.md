@@ -1,4 +1,4 @@
-# coder-client: the coder client app (1.6.0, from the qnx-client app 1.4)
+# coder-client: the coder client app (1.6.2, from the qnx-client app 1.4)
 
 A client connects to the broker with the key file it got from the user, pins the broker's certificate authority
 and the master's public key (both are inside the key file), announces its coded capabilities and repeats the
@@ -260,6 +260,21 @@ gate: a real client with the gate as its runner, short times, about 20 s). Sheet
 ## The supervisor's skill update (1.6.1)
 
 `./app.sh skill-update` (daily, by the client supervisor) takes ONLY `skills/client-supervisor/` from this checkout's
-branch, never `tools/`: the release hash and your key file stay as they are. `--check` only looks; `--reset` puts the
-folder back before your own app update (`./app.sh skill-update --reset && git pull --ff-only`; a new client program
-needs a new key file with its release hash). A skill whose `requires-app` names a newer VERSION is skipped.
+branch, never `tools/`. `--check` only looks; `--reset` puts the folder back. A skill whose `requires-app` names a
+newer VERSION is skipped.
+
+## The key no longer pins a release; the app update (1.6.2)
+
+- **One key file for good.** The key file is the client's identity only. Its `client_release_sha256` is ignored (old
+  key files still load) and `user_keytool.py` writes it empty. An app update never needs a new seed, cid or key-list
+  entry.
+- **The master checks the release instead.** The client announces `coder-1.6:<first 32 hex of its release hash>`
+  (the broker passes the code on unchanged). The master accepts the last 5 releases of this repo's branch
+  (QNX_CLIENT_REPO on the master). An older or unknown release gets no go-ahead and one `update` notice: the client
+  writes `update_needed.json` for its supervisor.
+- **`./app.sh app-update`** (daily, and on an `update` notice, by the supervisor): the skill update first, then this
+  clone moves fast forward to its branch's newest commit (`APP_UP_TO_DATE`, `APP_UPDATED OLD..NEW`: restart the
+  client, `APP_SKIPPED CODE`). In a container whose app folder is the host clone mounted read-only, the host runs
+  `scripts/app-update.sh client-supervisor STATE_DIR` and restarts the container.
+- **Helpers through files**: a supervisor that runs as a subagent asks its manager for helpers through
+  `helpers/<ID>/` in its state folder; the manager follows `skills/client-supervisor/MANAGER.md`.

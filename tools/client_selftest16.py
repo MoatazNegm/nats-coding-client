@@ -106,6 +106,11 @@ def test_notices(d):
     step(out == {"ok": True} and isinstance(ms.get("last_alive"), int) and abs(ms["last_alive"] - q.now()) < 5 and
          len(lines(mf)) == 1 and stat.S_IMODE(os.stat(mf).st_mode) == 0o600 and lines(mf)[0]["data"]["type"] == "alive",
          "alive (task_id empty) is taken: master_seen.json {last_alive}; the signed envelope is kept in notices/_master.jsonl (mode 600)")
+    out = run(take(notice(mkey, seq, cid, "update", code="release")))
+    un = q.read_json(os.path.join(sd, "update_needed.json")) or {}
+    step(out == {"ok": True} and un.get("release") == c.release_hash()[:32] and len(lines(mf)) == 2 and
+         refused(lambda: run(take(notice(mkey, seq, cid, "update", TID))), "bad_notice"),
+         "(1.6.2) update (no task id): update_needed.json names this release for the supervisor; recorded in _master")
     step(refused(lambda: run(take(notice(mkey, seq, cid, "alive", TID))), "bad_notice") and
          refused(lambda: run(take(notice(mkey, seq, cid, "go", ""))), "bad_notice") and
          refused(lambda: run(take(notice(mkey, seq, cid, "received", "../x"))), "bad_notice"),
@@ -125,7 +130,7 @@ def test_notices(d):
     step(refused(lambda: run(take(sb)), "not_delegated"), "alive signed by a standby with no delegation note is refused")
     note = q.seal(mkey, "delegation", {"standby_public_key": skey.pub, "serial": 1}, seq, cid="master")
     client_dr.take(sd, mkey.pub, note)
-    step(run(take(notice(skey, seq, cid, "alive", signer="standby"))) == {"ok": True} and len(lines(mf)) == 2,
+    step(run(take(notice(skey, seq, cid, "alive", signer="standby"))) == {"ok": True} and len(lines(mf)) == 3,
          "alive signed by the delegated standby is taken (delegation note of the primary)")
 
     # received / go: marked only for a task this client holds; recorded either way
@@ -444,14 +449,15 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.6.0" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.6.2" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.6.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.CLIENT_VERSION),
-         "version 1.6.0 (VERSION); the client announces coder-1.6 (a short code)")
+    step(ver == "1.6.2" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+         c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
+         "version 1.6.2 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def main():

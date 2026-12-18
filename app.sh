@@ -17,8 +17,11 @@
 #   notices [TASK_ID] [--last N]   (1.6) the master's notices this client accepted, decoded, one JSON line each
 #   health                         (1.6) one JSON line: connected, registered, last_alive_ago_s, master_down, broker_down
 #   skill-update [--check|--reset] (1.6.1) take the newest client-supervisor skill folder from this repo's branch, ONLY that
-#                                  folder (never tools/: the release hash and the key file stay as they are); --reset before
+#                                  folder (never tools/; the app moves with app-update); --reset before
 #                                  the operator's own app update (then git pull)
+#   app-update                     (1.6.2) the newest app of this repo's branch (skill update first, then the whole clone,
+#                                  fast forward only); APP_UPDATED: restart the client when no work is in hand. The key
+#                                  file pins no release since 1.6.2, so it keeps working
 #   records ARGS...                (1.6) the client supervisor's records (tools/client_records.py; <state>/records.sqlite)
 # The client makes NO key: the key file comes from the user (QNX_KEY_FILE, mode 600, may be read-only).
 # run = foreground (container, service manager): start, keep running (a key that is not listed yet is tried
@@ -26,10 +29,10 @@
 cd "$(dirname "$0")" && . scripts/common.sh
 need QNX_KEY_FILE QNX_STATE_DIR QNX_CAPS
 APP_ROLE=client
-APP_NAME=coder-client        # the coder client app (1.6.0); the role stays client for the broker
+APP_NAME=coder-client        # the coder client app (1.6.2); the role stays client for the broker
 APP_STATE="$QNX_STATE_DIR"
 APP_LOGS=("$QNX_STATE_DIR/client.log" "$QNX_STATE_DIR/client.out")
-APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT | status TASK_ID CODE | notices [TASK_ID] [--last N] | health | skill-update [--check|--reset] | records seen|attempt|failure|exhausted|bar|done|event|query|usage|totals ..."
+APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT | status TASK_ID CODE | notices [TASK_ID] [--last N] | health | skill-update [--check|--reset] | app-update | records seen|attempt|failure|exhausted|bar|done|event|query|usage|totals ..."
 role_running() { alive "$QNX_STATE_DIR/client.pid"; }
 role_set_up() { [ -d "$QNX_STATE_DIR" ] && [ -f "$QNX_KEY_FILE" ]; }     # the proof of the connection is the start itself
 . scripts/app-lib.sh
@@ -44,6 +47,7 @@ case "$1" in
   notices|health)    # (1.6) read only: the recorded notices / one JSON line about the master and the broker
     exec "$PY" tools/client.py "$@" --state-dir "$QNX_STATE_DIR" ;;
   skill-update) shift; exec scripts/skill-update.sh client-supervisor "$QNX_STATE_DIR" "$@" ;;   # (1.6.1) daily, by the supervisor
+  app-update) exec scripts/app-update.sh client-supervisor "$QNX_STATE_DIR" ;;                    # (1.6.2) daily, and on an update notice
   records)   # (1.6) the client supervisor's records, keyed by slice ID
     shift; exec "$PY" tools/client_records.py "$@" --state-dir "$QNX_STATE_DIR" ;;
   connect-test)   # one connection with the key file (default: this client's), then closed: says whether the broker accepts the key

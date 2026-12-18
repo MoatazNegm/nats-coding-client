@@ -30,7 +30,7 @@ def main():
     except OSError:
         point(False, "the key file is there", "set QNX_KEY_FILE to the file you got from the user")
     except Refused as r:
-        point(False, "the key file is valid (%s)" % r.code, "ask the user for a new key file; for release_mismatch install the named release")
+        point(False, "the key file is valid (%s)" % r.code, "ask the user for a new key file")
     names = runner_env_names(a.runner_env)
     print("INFO: the runner gets a minimal environment (%s when set, the QNX_* values of its task)%s; never the client's own"
           % (", ".join(RUNNER_ENV[:4]) + " ...", " plus QNX_RUNNER_ENV: " + ", ".join(names) if names else ""))

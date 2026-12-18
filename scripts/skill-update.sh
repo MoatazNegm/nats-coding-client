@@ -4,8 +4,7 @@
 # The supervisor's daily skill update. It fetches this checkout's branch (QNX_SKILL_BRANCH, empty: the branch the
 # checkout is on) from origin and compares skills/NAME/ there with the skill folder this node runs on (the commit in
 # STATE_DIR/skill-commit.NAME; at the first run the checkout's own HEAD). Only that folder is ever taken: no app code,
-# no tool, no script. On the client that matters most: the client's release hash covers tools/*.py, and a newer app
-# would stop the client's key file from matching. App updates stay the operator's job.
+# no tool, no script. The app itself moves with scripts/app-update.sh (1.6.2), which runs this script first.
 #
 # One line on stdout:
 #   UP_TO_DATE NAME COMMIT

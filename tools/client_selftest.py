@@ -2,7 +2,7 @@
 """client_selftest: proves the client program without a broker, in a throwaway directory.
 The key file used here is a throwaway made for this test only (a real key file comes from the user).
 Prints PASS/FAIL per step and RESULT; exit 0 or 1."""
-import argparse, json, os, shutil, subprocess, sys
+import argparse, re, json, os, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import qnx_common as q
@@ -50,7 +50,10 @@ def main():
         write(dict(body, public_key=mpub))
         step(refused(lambda: c.load_key_file(kf), "bad_key_file"), "a key file whose seed and public key differ is refused")
         write(dict(body, client_release_sha256="0" * 64))
-        step(refused(lambda: c.load_key_file(kf), "release_mismatch"), "a client program that is not the named release refuses to start")
+        step(c.load_key_file(kf)[1].pub == pub and re.match(r"^coder-1\.6:[0-9a-f]{32}$", c.announce_version()) and
+             q.CODE_RE.match(c.announce_version()),
+             "(1.6.1) the key is the identity only: an older key file pinning another release still loads; the release "
+             "travels in the announce instead (a code the broker passes on)")
         write(dict(body, broker_url="nats://localhost:4222"))
         step(refused(lambda: c.load_key_file(kf), "bad_key_file"), "a broker address without TLS is refused")
         step(refused(lambda: q.check_tags(["can do everything"], vocab=q.VOCAB), "bad_capabilities"), "capabilities are coded tags from the vocabulary only")
