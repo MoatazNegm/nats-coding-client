@@ -27,6 +27,13 @@ result        (a fixer) the result of a task that waits for a fixer, or a later 
               result is a pass; a later result keeps the outcome the task has (a note alone never makes a pass)
 progress      (a fixer) one short line about the work on a task: progress TASK_ID TEXT; kept by the running client,
               sent at once, and given as the answer when the master asks (ask-progress)
+status        (coder 1.6, the client supervisor) status TASK_ID CODE: one signed status with a code of the agreed
+              forms (claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, claim_timeout,
+              p:ROLE:mN:eN:STEP:aN), sent by the running client; exit 0 acknowledged, 2 refused, 3 not sent
+notices       (coder 1.6) notices [TASK_ID] [--last N]: the master's notices this client accepted, decoded, one JSON
+              line each (notices/<task>.jsonl, notices/_master.jsonl for alive)
+health        (coder 1.6) one JSON line: client_running, connected, registered, last_alive_ago_s, master_down (no
+              alive for 65 minutes), broker_down (not connected or not registered for 5 minutes)
 release-hash  print the sha256 of this client program's release (the user puts it into key files)
 (1.3.0, the size rule) A task file larger than 50 KiB does not come through the broker: the signed task names a files
 repo (files_repo {url, ref, files}); the client fetches it like a task's temp repo (the same allow list, git without
@@ -52,9 +59,26 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo,
                         INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
 import client_dr  # noqa: E402  (1.4.0) a delegated standby master
+from client_records import slice_of, bar_add, barred_read  # noqa: E402  (coder 1.6) slices this client is barred from
+from qnx_common import RESULT_TTL  # noqa: E402
 
-CLIENT_VERSION = "coder-1.5"                 # coder client 1.5 (from qnxc-1.4): replies as a pull request on the
-                                             # master's temp repo, answers an offer only when free (ready only)
+CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4): replies as a pull request on the
+                                             # master's temp repo, answers an offer only when free (ready only);
+                                             # 1.6: the notices of the keep-the-channel-open rules, barred slices
+# (coder 1.6) the master's notices of plan sections 5, 12 and 13. Each one carries only {to, type, task_id} and, for
+# some, one short code (code); `alive` names no task (task_id ""). They are recorded (notices/<task>.jsonl) for the
+# client supervisor, who acts on them: go, reject, answered, warn_loop are only recorded here.
+NOTICE_NEW = ("alive", "received", "go", "reject", "answered", "drop", "warn_loop")
+NOTICE_FIELDS = {"to", "type", "task_id", "code"}
+MASTER_FILE = "_master"                      # notices/_master.jsonl: notices that name no task (alive)
+RESEND_AFTER = 600                           # a result sent this long ago with no `received` goes again on `alive`
+MASTER_DOWN_S = 65 * 60                      # no `alive` this long: the master is down (plan 13.4)
+BROKER_DOWN_S = 5 * 60                       # not connected or not registered this long: the broker is unreachable
+# (coder 1.6) the status codes a client supervisor sends (./app.sh status TASK CODE): the agreed vocabulary only, so
+# nothing but a short code of a known form travels. started / progress / files_received are this program's own.
+STATUS_CODE_RE = re.compile(r"^(claim|ack:reject|drop:ambiguous|exhausted|claim_timeout|ask:[1-9][0-9]{0,2}"
+                            r"|appeal:[a-z][a-z0-9_]{0,31}"
+                            r"|p:[a-z][a-z0-9_-]{0,23}:m[0-9]{1,2}:e[0-9]{1,2}:[a-z][a-z0-9_-]{0,23}:a[0-9]{1,3})$")
 SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
 ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a directory of spool/ (as ID_RE: no dot)
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
@@ -144,6 +168,30 @@ def drop_entry(p):
     except FileNotFoundError:
         pass
 
+def check_status_code(c):
+    """(coder 1.6) A status code of the client supervisor: CODE_RE and one of the agreed forms (STATUS_CODE_RE)."""
+    if not isinstance(c, str) or not CODE_RE.fullmatch(c) or not STATUS_CODE_RE.fullmatch(c):
+        raise Refused("bad_status_code", "one of claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, "
+                                         "claim_timeout, p:ROLE:mN:eN:STEP:aN")
+    return c
+
+
+def check_new_notice(d):
+    """(coder 1.6) A notice of the new types carries {to, type, task_id} and at most one short code: `alive` names no
+    task (task_id ""), every other one a plain task id. Anything else is refused bad_notice."""
+    tid = d.get("task_id")
+    if set(d) - NOTICE_FIELDS or not isinstance(tid, str):
+        raise Refused("bad_notice")
+    if d["type"] == "alive":
+        if tid != "":
+            raise Refused("bad_notice")
+    elif not ID_RE.fullmatch(tid) or tid == MASTER_FILE:
+        raise Refused("bad_notice")
+    if "code" in d and (not isinstance(d["code"], str) or not CODE_RE.fullmatch(d["code"])):
+        raise Refused("bad_notice")
+    return d
+
+
 class Client:
     def __init__(self, a):
         self.a = a
@@ -181,7 +229,8 @@ class Client:
         self.guard = ReplayGuard(self.st["seen"])
         self.seq = SeqStore(self.p("seq.json"))
         self.left, self.auth_errors, self.proc, self.cancelled = False, 0, None, set()
-        self.info = {"cid": self.cid, "connected": False, "registered": False, "announces": 0, "refused": ""}
+        self.info = {"cid": self.cid, "connected": False, "registered": False, "announces": 0, "refused": "",
+                     "started": now(), "down_since": now()}   # (1.6) since when not connected or not registered
         # The status file says "not connected, not registered" from the first moment of this run, before the broker
         # is asked: a reader never sees what an earlier run (ended by kill -9) left behind as if it were now.
         self.save()
@@ -194,6 +243,12 @@ class Client:
             f.write("%s %s\n" % (time.strftime("%H:%M:%S"), " ".join(str(x) for x in a)))
 
     def save(self):
+        # (coder 1.6) down_since: when this run was last seen not connected or not registered (None while both
+        # hold); ./app.sh health tells "broker down" from it (5 minutes, plan 13.4)
+        if self.info["connected"] and self.info["registered"]:
+            self.info["down_since"] = None
+        elif not self.info.get("down_since"):
+            self.info["down_since"] = now()
         write_json(self.p("state.json"), self.st)
         write_json(self.p("status.json"), dict(self.info, running=self.st["running"], queue=self.st["queue"],
                                                offer=(self.offer or {}).get("task_id", ""),
@@ -350,6 +405,9 @@ class Client:
         if not isinstance(o, dict):
             raise Refused("bad_offer")
         q, tid = str(o.get("q", ""))[:64], str(o.get("task_id", ""))[:64]
+        if slice_of(tid) in barred_read(self.dir):            # (coder 1.6) a barred slice: never answered at all
+            self.log("offer", tid, "not answered: its slice", slice_of(tid), "is barred here")
+            return None
         w = o.get("window")
         w = min(max(float(w), 0.0), 60.0) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
         busy = self.st["running"] is not None
@@ -425,6 +483,8 @@ class Client:
             tid = d["task_id"]
             if env["task_id"] != tid:
                 raise Refused("bad_task")
+            if slice_of(tid) in barred_read(self.dir):          # (coder 1.6) dropped here, or told to drop it
+                raise Refused("barred", slice_of(tid))
             if tid in self.st["done"]:
                 state = "done"
             elif tid == self.st["running"]:
@@ -482,6 +542,8 @@ class Client:
         if not isinstance(d, dict) or d.get("to") != self.cid:
             raise Refused("not_for_me")
         tid, typ = str(d.get("task_id", "")), d.get("type")
+        if typ in NOTICE_NEW:
+            check_new_notice(d)
         if typ == "session":
             self.st["sessions"][tid] = d
             self.session_ev.set()
@@ -512,17 +574,89 @@ class Client:
             else:
                 self.log("repo_received for", tid, ": this client holds no result repo of it (removed already)")
         elif typ == "withdraw":
-            if tid in self.st["queue"]:
-                self.st["queue"].remove(tid)
-                self.st["tasks"].pop(tid, None)
-            elif tid == self.st["running"]:
-                self.cancelled.add(tid)
-                if self.proc and self.proc.returncode is None:
-                    self.proc.kill()
+            self.cancel_task(tid)
+        elif typ == "alive":                                                # (coder 1.6) the master is up
+            write_json(self.p("master_seen.json"), {"last_alive": now()})
+            if self.resend_unreceived():                                    # results it may never have had
+                asyncio.ensure_future(self.flush_outbox())
+        elif typ in ("received", "go"):                                     # (coder 1.6) the result reached the
+            self.mark_task(tid, typ)                                        # master / the go-ahead to code
+        elif typ == "drop":                                                 # (coder 1.6) never this slice again
+            slc = slice_of(tid)
+            if bar_add(self.dir, slc, tid, d.get("code", "")):
+                self.log("slice", slc, "barred: the master told this client to drop", tid, d.get("code", ""))
+            self.cancel_task(tid)
+        elif typ in ("reject", "answered", "warn_loop"):                    # (coder 1.6) for the client supervisor
+            self.log("notice", typ, "for", tid, d.get("code", ""), "(recorded: ./app.sh notices %s)" % tid)
         else:
             raise Refused("bad_notice")
+        self.record_notice(tid, env)
         self.save()
         return {"ok": True}
+
+    def cancel_task(self, tid):
+        """withdraw (and drop): a queued task leaves the queue, a running one is stopped and sends no result."""
+        if tid in self.st["queue"]:
+            self.st["queue"].remove(tid)
+            self.st["tasks"].pop(tid, None)
+        elif tid == self.st["running"]:
+            self.cancelled.add(tid)
+            if self.proc and self.proc.returncode is None:
+                self.proc.kill()
+
+    def record_notice(self, tid, env):
+        """(coder 1.6) Every accepted notice, its signed envelope as it came, one line in notices/<task>.jsonl (mode
+        600; notices/_master.jsonl for one that names no task). The client supervisor reads them (./app.sh notices)."""
+        key = tid if ID_RE.fullmatch(tid) and tid != MASTER_FILE else MASTER_FILE
+        os.makedirs(self.p("notices"), mode=0o700, exist_ok=True)
+        append_line(self.p("notices", key + ".jsonl"), env)
+
+    def mark_task(self, tid, typ):
+        """(coder 1.6) received -> tasks/<tid>/received.json, go -> tasks/<tid>/go.json ({"<typ>_at": time}), only for a
+        task this client took (its folder is there); otherwise the notice is only recorded."""
+        td = self.p("tasks", tid)
+        if not os.path.isdir(td) or os.path.islink(td):
+            return self.log("notice", typ, "for", tid, ": this client does not hold that task (only recorded)")
+        write_json(os.path.join(td, typ + ".json"), {typ + "_at": now()})
+        self.log("notice", typ, "for", tid, "kept: tasks/%s/%s.json" % (tid, typ))
+
+    def got_by_master(self, tid, since):
+        """True when the master said it has a result of tid sent at `since` or later: a `received` notice, or a
+        receipt (the master's verdict, or its refusal), that came after it. This client's own clock on both sides."""
+        r = read_json(self.p("tasks", tid, "received.json")) or {}
+        if isinstance(r, dict) and isinstance(r.get("received_at"), int) and r["received_at"] >= since:
+            return True
+        for f in (tid + ".json", tid + ".later.jsonl"):
+            try:
+                if os.stat(self.p("receipts", f)).st_mtime >= since:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def resend_unreceived(self, t=None):
+        """(coder 1.6, plan 13.4) On `alive`: a result the broker took more than RESEND_AFTER seconds ago that the
+        master never confirmed (no `received`, no receipt since) goes back into the outbox. The master counts only
+        the first copy. Not after its task's results stop living at the broker (task end + RESULT_TTL). Returns the
+        number put back."""
+        t, n = t or now(), 0
+        for tid, dn in list(self.st["done"].items()):
+            if not ID_RE.fullmatch(tid):
+                continue
+            sr = read_json(self.p("tasks", tid, "sent-result.json"))
+            if not isinstance(sr, dict) or not isinstance(sr.get("result"), dict) or not isinstance(sr.get("at"), int):
+                continue
+            key = sr.get("key") if isinstance(sr.get("key"), str) else tid
+            if key in self.st["outbox"] or t - sr["at"] <= RESEND_AFTER or self.got_by_master(tid, sr["at"]):
+                continue
+            if t > int((dn or {}).get("task_expires_at") or 0) + RESULT_TTL:
+                continue
+            self.st["outbox"][key] = sr["result"]
+            n += 1
+            self.log("result of", tid, "sent again: the master is up (alive) and never said it has it (no received)")
+        if n:
+            self.save()
+        return n
 
     # ---------- the own queue: one task in progress at a time ----------
     async def worker(self):
@@ -724,6 +858,23 @@ class Client:
         self.log("progress of", tid, "sent:", phase, "(acknowledged)" if ok else "(NOT acknowledged)")
         return ok
 
+    async def send_status(self, tid, code):
+        """(coder 1.6) One signed status {task_id, state: CODE} of the client supervisor (claim, ack:reject, ask:N,
+        drop:ambiguous, exhausted, appeal:REASON, claim_timeout, p:ROLE:mM:eE:STEP:aN). Sent once, now: the answer
+        says whether the broker took it (rc 3: not sent, the supervisor sends it again)."""
+        exp = result_expiry((self.task_data(tid) or {}).get("expires_at", 0))
+        try:
+            res = loads((await self.nc.request(S.up(self.cid, "status"), self.sealed(
+                "status", {"task_id": tid, "state": code}, task_id=tid, expires_at=exp), timeout=5)).data)
+        except Exception as e:
+            self.log("status", code, "of", tid, "NOT sent:", type(e).__name__)
+            return {"ok": False, "rc": 3, "msg": "NOT sent: the broker did not answer (%s); send it again" % type(e).__name__}
+        if not res.get("ok"):
+            self.log("status", code, "of", tid, "refused by the broker:", res.get("code"))
+            return {"ok": False, "msg": "REFUSED: %s (by the broker)" % res.get("code", "")}
+        self.log("status", code, "of", tid, "sent (acknowledged by the broker)")
+        return {"ok": True, "msg": "status %s of %s sent: acknowledged by the broker" % (code, tid)}
+
     async def requests_loop(self):
         """The commands of the fixer (./app.sh result, ./app.sh progress) reach the running client as request files
         in <state dir>/requests (mode 700): one connection, one sequence of signed messages."""
@@ -770,6 +921,8 @@ class Client:
             ok = await self.send_progress(tid)
             return {"ok": True, "msg": "progress of %s kept (the answer to the master's next ask-progress) and sent: %s"
                     % (tid, "acknowledged by the broker" if ok else "NOT acknowledged (the master gets it when it asks)")}
+        if kind == "status":                                            # (coder 1.6) ./app.sh status TASK CODE
+            return await self.send_status(tid, check_status_code(req.get("code")))
         if kind != "result":
             raise Refused("bad_request")
         outcome, fix_repo, note = req.get("outcome"), req.get("fix_repo"), req.get("note")
@@ -1105,9 +1258,17 @@ class Client:
                                                                                          expires_at=exp), timeout=5)).data)
                 if res.get("ok") and key in self.st["outbox"]:
                     del self.st["outbox"][key]
+                    self.keep_sent(key, result)
                     self.save()
             except Exception as e:
                 self.log("result not acknowledged yet", tid, type(e).__name__)
+
+    def keep_sent(self, key, result):
+        """(coder 1.6) The last result of a task the broker took, kept with the time: sent again on `alive` when the
+        master never said `received` (resend_unreceived)."""
+        td = self.p("tasks", result["task_id"])
+        if ID_RE.fullmatch(result["task_id"]) and os.path.isdir(td) and not os.path.islink(td):
+            write_json(os.path.join(td, "sent-result.json"), {"key": key, "result": result, "at": now()})
 
     # ---------- the bridge to the session instance (request and reply through the broker) ----------
     async def bridge(self, tid, reader, writer):
@@ -1186,8 +1347,18 @@ def ask_client(a):
     if not a.task_id:
         die("usage: result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT] | result TASK_ID "
             "--outcome fail|blocked|error --note TEXT (no fix repo: say why) | result TASK_ID --note TEXT (a later result: "
-            "keeps the outcome the task has) | progress TASK_ID TEXT")
-    if a.cmd == "progress":
+            "keeps the outcome the task has) | progress TASK_ID TEXT | status TASK_ID CODE")
+    if a.cmd == "status":                                       # (coder 1.6) checked here too: nothing to send
+        if not a.text:
+            die("usage: status TASK_ID CODE")
+        if not ID_RE.fullmatch(a.task_id):
+            die("bad_task_id: %s is not a task id" % a.task_id[:64])
+        try:
+            check_status_code(a.text)
+        except Refused as r:
+            die(str(r))
+        req = {"kind": "status", "task_id": a.task_id, "code": a.text}
+    elif a.cmd == "progress":
         if not a.text:
             die("usage: progress TASK_ID TEXT (one short line)")
         req = {"kind": "progress", "task_id": a.task_id, "note": a.text}
@@ -1213,13 +1384,80 @@ def ask_client(a):
             die("the running client took the request but did not answer within 40 s (see ./app.sh logs)", 3)
     os.remove(ans_p)
     print(ans.get("msg", ""))
-    sys.exit(0 if ans.get("ok") else 2)
+    rc = ans.get("rc")                                          # (1.6) status: 3 = not sent, send it again
+    sys.exit(0 if ans.get("ok") else rc if rc in (2, 3) else 2)
+
+
+def notice_line(env):
+    """(coder 1.6) The decoded data of one recorded notice, for ./app.sh notices: who signed it and when, its type,
+    task id, code and its other fields; a session's users are only counted (their passwords are not printed)."""
+    d = dict(env.get("data") or {}) if isinstance(env, dict) else {}
+    d.pop("to", None)
+    if isinstance(d.get("users"), list):
+        d["users"] = "%d session user(s), not shown" % len(d["users"])
+    return dict(d, issued_at=env.get("issued_at"), signer=env.get("cid"))
+
+
+def show_notices(sd, tid=None, last=None):
+    nd = os.path.join(sd, "notices")
+    if tid:
+        if not ID_RE.fullmatch(tid):
+            die("bad_task_id: %s is not a task id" % tid[:64])
+        names = [tid + ".jsonl"]
+    else:
+        try:
+            names = sorted(n for n in os.listdir(nd) if n.endswith(".jsonl"))
+        except OSError:
+            names = []
+    out = []
+    for n in names:
+        try:
+            with open(os.path.join(nd, n)) as f:
+                for line in f:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+    out.sort(key=lambda e: (e.get("issued_at") or 0, e.get("seq") or 0) if isinstance(e, dict) else (0, 0))
+    if last:
+        out = out[-last:]
+    for e in out:
+        print(json.dumps(notice_line(e), sort_keys=True))
+
+
+def health(sd, t=None):
+    """(coder 1.6, plan 13.4) One JSON line: is the client connected and registered, how long since the master's last
+    `alive`, and whether the master (no alive for 65 minutes) or the broker (not connected or not registered for 5
+    minutes) counts as down. One clock: this node's. The client not running: connected and registered are false,
+    broker_down is null (unknown), and master_down counts from the last alive alone."""
+    t = t or now()
+    st = read_json(os.path.join(sd, "status.json")) or {}
+    running = bool(pid_running(os.path.join(sd, "client.pid")))
+    connected = running and st.get("connected") is True
+    registered = running and st.get("registered") is True
+    la = (read_json(os.path.join(sd, "master_seen.json")) or {}).get("last_alive")
+    la = la if isinstance(la, int) and not isinstance(la, bool) else None
+    ref = la if la is not None else (st.get("started") if running and isinstance(st.get("started"), int) else None)
+    if not running:
+        broker_down = None
+    elif connected and registered:
+        broker_down = False
+    else:
+        since = st.get("down_since") if isinstance(st.get("down_since"), int) else st.get("started")
+        broker_down = isinstance(since, int) and t - since >= BROKER_DOWN_S
+    return {"client_running": running, "connected": connected, "registered": registered,
+            "last_alive_ago_s": (t - la) if la is not None else None,
+            "master_down": ref is not None and t - ref >= MASTER_DOWN_S, "broker_down": broker_down}
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["run", "check", "queue", "release-hash", "result", "progress"])
-    ap.add_argument("task_id", nargs="?", help="result, progress: the task id")
-    ap.add_argument("text", nargs="?", help="progress: one short line")
+    ap.add_argument("cmd", choices=["run", "check", "queue", "release-hash", "result", "progress", "status", "notices",
+                                    "health"])
+    ap.add_argument("task_id", nargs="?", help="result, progress, status: the task id; notices: only this task's")
+    ap.add_argument("text", nargs="?", help="progress: one short line; status: the status code")
+    ap.add_argument("--last", type=int, default=0, help="notices: only the last N")
     ap.add_argument("--repo", dest="fix_repo", help="result: the fixer's fix repo: OWNER/NAME or https://HOST/OWNER/NAME "
                     "(a bare NAME needs --owner or QNX_FIX_OWNER); it travels as https://HOST/OWNER/NAME. Required for a pass of a "
                     "task that waits for its fixer; a fail / blocked / error may leave it out with a --note (the reason)")
@@ -1283,8 +1521,12 @@ def main():
             print("in progress: %s\nqueued: %s\ndone: %d\nresults not yet acknowledged: %s" % (
                 run, ",".join(st.get("queue", [])) or "-", len(st.get("done", {})),
                 ",".join(st.get("outbox", {})) or "-"))
-        elif a.cmd in ("result", "progress"):
+        elif a.cmd in ("result", "progress", "status"):
             ask_client(a)
+        elif a.cmd == "notices":
+            show_notices(a.state_dir or die("--state-dir is required"), a.task_id, a.last)
+        elif a.cmd == "health":
+            print(json.dumps(health(a.state_dir or die("--state-dir is required")), sort_keys=True))
         elif a.cmd == "check":
             asyncio.run(check(a if a.key_file else die("--key-file is required")))
         else:

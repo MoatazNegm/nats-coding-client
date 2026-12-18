@@ -46,7 +46,7 @@ This file is the same in the three role skills. Plan: `qnlean-contributors-nats-
 | `qnx.m.task.put` | master -> dispatcher (request) | envelope kind `task`, data `Task` |
 | `qnx.m.task.withdraw` | master -> dispatcher (request) | envelope kind `withdraw`, data `{task_id}` |
 | `qnx.m.pause` | master -> dispatcher (request) | envelope kind `pause`, data `{paused: bool}` |
-| `qnx.m.notice` | master -> dispatcher (request) | envelope kind `notice`, data `{to: cid, type: session|receipt|withdraw, task_id, ...}`; forwarded unchanged |
+| `qnx.m.notice` | master -> dispatcher (request) | envelope kind `notice`, data `{to: cid, type: session|receipt|withdraw, task_id, ...}` (coder 1.6 adds the types alive, received, go, reject, answered, drop, warn_loop: `{to, type, task_id[, code]}`, `alive` with task_id ""); forwarded unchanged |
 | `qnx.m.ack` | master -> dispatcher | envelope kind `ack`, data `{upto: n, epoch: e, resend: bool}`: `n` events of broker set-up `e` are taken. Answer (when asked as a request): `{ok, open, epoch, low, next}` |
 | `qnx.b.evt.<type>` | dispatcher -> master | event record (section 6) |
 | `qnx.c.<cid>.up.announce` | client -> dispatcher (request) | envelope kind `announce`, data `Announce` |

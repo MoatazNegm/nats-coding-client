@@ -10,16 +10,22 @@
 #                                  --repo is required for a pass; a fail|blocked|error may leave it out with --note (why).
 #                                  No --outcome: the first result is a pass; a later result keeps the task's outcome (1.2.2)
 #   progress TASK_ID TEXT          (a fixer) one short line about the work; sent now and the answer to the master's ask-progress
+#   status TASK_ID CODE            (1.6, the client supervisor) one signed status code (claim, ack:reject, ask:N, drop:ambiguous,
+#                                  exhausted, appeal:REASON, claim_timeout, p:ROLE:mN:eN:STEP:aN); exit 0 acked, 2 refused, 3 not sent.
+#                                  `status` alone is still the service status
+#   notices [TASK_ID] [--last N]   (1.6) the master's notices this client accepted, decoded, one JSON line each
+#   health                         (1.6) one JSON line: connected, registered, last_alive_ago_s, master_down, broker_down
+#   records ARGS...                (1.6) the client supervisor's records (tools/client_records.py; <state>/records.sqlite)
 # The client makes NO key: the key file comes from the user (QNX_KEY_FILE, mode 600, may be read-only).
 # run = foreground (container, service manager): start, keep running (a key that is not listed yet is tried
 # again every QNX_APP_RETRY seconds), stop on TERM.
 cd "$(dirname "$0")" && . scripts/common.sh
 need QNX_KEY_FILE QNX_STATE_DIR QNX_CAPS
 APP_ROLE=client
-APP_NAME=coder-client        # the coder client app (1.5.0); the role stays client for the broker
+APP_NAME=coder-client        # the coder client app (1.6.0); the role stays client for the broker
 APP_STATE="$QNX_STATE_DIR"
 APP_LOGS=("$QNX_STATE_DIR/client.log" "$QNX_STATE_DIR/client.out")
-APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT"
+APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT | status TASK_ID CODE | notices [TASK_ID] [--last N] | health | records seen|attempt|failure|exhausted|bar|done|event|query ..."
 role_running() { alive "$QNX_STATE_DIR/client.pid"; }
 role_set_up() { [ -d "$QNX_STATE_DIR" ] && [ -f "$QNX_KEY_FILE" ]; }     # the proof of the connection is the start itself
 . scripts/app-lib.sh
@@ -28,6 +34,13 @@ case "$1" in
   whoami)    "$PY" tools/client_whoami.py "${2:-$QNX_KEY_FILE}" ;;
   result|progress)   # a fixer's result / progress line, handed to the RUNNING client (it signs and sends)
     exec "$PY" tools/client.py "$@" --state-dir "$QNX_STATE_DIR" ;;
+  status)    # (1.6) with TASK_ID CODE: a status code of the client supervisor; alone: the service status (as before)
+    if [ $# -ge 2 ]; then exec "$PY" tools/client.py "$@" --state-dir "$QNX_STATE_DIR"; fi
+    app_main "$@" ;;
+  notices|health)    # (1.6) read only: the recorded notices / one JSON line about the master and the broker
+    exec "$PY" tools/client.py "$@" --state-dir "$QNX_STATE_DIR" ;;
+  records)   # (1.6) the client supervisor's records, keyed by slice ID
+    shift; exec "$PY" tools/client_records.py "$@" --state-dir "$QNX_STATE_DIR" ;;
   connect-test)   # one connection with the key file (default: this client's), then closed: says whether the broker accepts the key
     rel=(); [ "$QNX_NO_RELEASE_CHECK" = "1" ] && rel=(--no-release-check)
     if out="$("$PY" tools/client.py check --key-file "${2:-$QNX_KEY_FILE}" "${rel[@]}" 2>&1)"; then ok "$out"; else bad "$out"; fi

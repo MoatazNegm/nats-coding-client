@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""client_selftest16 (coder client 1.6): proves the 1.6 parts of the client without a broker, in a throwaway directory:
+the new notices (alive, received, go, reject, answered, drop, warn_loop) and their records, a result sent again on
+`alive`, barred slices (offer, task), the status command and its codes, health, the notices listing, and
+client_records. The keys here are throwaway keys made for this test only. Prints PASS/FAIL per step and RESULT;
+exit 0 or 1."""
+import argparse, asyncio, contextlib, io, json, os, shutil, stat, subprocess, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import qnx_common as q          # noqa: E402
+import client as c              # noqa: E402
+import client_dr                # noqa: E402
+import client_records as cr     # noqa: E402
+
+RES = []
+def step(ok, text):
+    RES.append(bool(ok))
+    print("%s: %s" % ("PASS" if ok else "FAIL", text), flush=True)
+
+def refused(fn, code):
+    try:
+        fn()
+    except q.Refused as r:
+        return r.code == code
+    return False
+
+CA = "-----BEGIN CERTIFICATE-----\nselftest\n-----END CERTIFICATE-----\n"
+TID, SLICE = "s-7k2q9xw4-r3", "s-7k2q9xw4"
+
+
+class Reply:
+    def __init__(self, data):
+        self.data = data
+
+class FakeNC:
+    """The broker's side of nc.request: answers {"ok": true} (or raises), keeps what was sent."""
+    def __init__(self, ok=True, fail=False):
+        self.sent, self.ok, self.fail = [], ok, fail
+        self.is_connected = True
+    async def request(self, subject, data, timeout=5):
+        if self.fail:
+            raise asyncio.TimeoutError()
+        self.sent.append((subject, q.loads(data)))
+        return Reply(q.canon({"ok": self.ok, "code": "" if self.ok else "bad_status"}))
+
+
+def make_client(d, mpub):
+    seed, pub = q.new_seed()
+    key = q.Key(seed)
+    kf = os.path.join(d, "key.json")
+    body = {"format": "qnx-client-key/1", "seed": seed, "public_key": pub, "cid": key.cid, "broker_url": "tls://localhost:4222",
+            "ca_pem": CA, "master_public_key": mpub, "client_release_sha256": "", "lab": True}
+    fd = os.open(kf, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(body, f)
+    a = argparse.Namespace(key_file=kf, no_release_check=True, state_dir=os.path.join(d, "state"), caps="api",
+                           repo_allow="https://", runner_env="", result_root="", terms_file=None, offer_hold=10.0,
+                           ready_only=1, fix_owner="", fix_host="github.com", fixer="auto", reply="pr", pr_cmd="",
+                           unpublish_cmd="", publish_cmd="", result_url_base="", result_keep_days=7.0, patch_max_mb=8.0,
+                           announce_interval=60.0, session_wait=1.0, task_timeout=10.0, runner="true")
+    cl = c.Client(a)
+    cl.flushed = 0
+    async def flush():
+        cl.flushed += 1
+    cl.flush_outbox = flush                           # no broker: a flush is only counted
+    cl.session_ev = asyncio.Event()                   # made by run() in the running client
+    return cl
+
+
+def notice(mkey, seq, cid, typ, tid="", signer="master", **extra):
+    data = dict({"to": cid, "type": typ, "task_id": tid}, **extra)
+    return q.seal(mkey, "notice", data, seq, cid=signer, task_id=tid)
+
+
+def lines(path):
+    try:
+        with open(path) as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except OSError:
+        return []
+
+
+def records(sd, *argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = cr.main(list(argv) + ["--state-dir", sd])
+    text = out.getvalue()
+    return rc, (json.loads(text) if text.count("\n") == 1 else {"_lines": text})
+
+
+def test_notices(d):
+    mkey, skey = q.Key(q.new_seed()[0]), q.Key(q.new_seed()[0])
+    seq = q.SeqStore()
+    cl = make_client(d, mkey.pub)
+    sd = cl.dir
+    cid = cl.cid
+    loop = asyncio.new_event_loop()
+    run = loop.run_until_complete
+    async def take(env):
+        return cl.take_notice(env)
+
+    # alive: task_id "" is taken for alive only; master_seen.json; recorded under notices/_master.jsonl (mode 600)
+    out = run(take(notice(mkey, seq, cid, "alive")))
+    ms = q.read_json(os.path.join(sd, "master_seen.json")) or {}
+    mf = os.path.join(sd, "notices", "_master.jsonl")
+    step(out == {"ok": True} and isinstance(ms.get("last_alive"), int) and abs(ms["last_alive"] - q.now()) < 5 and
+         len(lines(mf)) == 1 and stat.S_IMODE(os.stat(mf).st_mode) == 0o600 and lines(mf)[0]["data"]["type"] == "alive",
+         "alive (task_id empty) is taken: master_seen.json {last_alive}; the signed envelope is kept in notices/_master.jsonl (mode 600)")
+    step(refused(lambda: run(take(notice(mkey, seq, cid, "alive", TID))), "bad_notice") and
+         refused(lambda: run(take(notice(mkey, seq, cid, "go", ""))), "bad_notice") and
+         refused(lambda: run(take(notice(mkey, seq, cid, "received", "../x"))), "bad_notice"),
+         "an empty task id is taken for alive only; alive naming a task, or go / received without a plain task id, is refused")
+    step(refused(lambda: run(take(notice(mkey, seq, cid, "reject", TID, code="free text here"))), "bad_notice") and
+         refused(lambda: run(take(notice(mkey, seq, cid, "reject", TID, why="x"))), "bad_notice") and
+         refused(lambda: run(take(notice(mkey, seq, cid, "warn:loop", TID))), "bad_notice"),
+         "a new notice carries only {to, type, task_id} and a short code: free text, another field or an unknown type is refused")
+    # a notice of another key, a copy, the standby without and with a delegation note
+    step(refused(lambda: run(take(notice(q.Key(q.new_seed()[0]), seq, cid, "alive"))), "bad_signature"),
+         "a notice that the master did not sign is refused")
+    env = notice(mkey, seq, cid, "answered", TID)
+    run(take(env))
+    step(refused(lambda: run(take(env)), "replay_nonce") and len(lines(os.path.join(sd, "notices", TID + ".jsonl"))) == 1,
+         "the same notice twice is refused the second time (recorded once)")
+    sb = notice(skey, seq, cid, "alive", signer="standby")
+    step(refused(lambda: run(take(sb)), "not_delegated"), "alive signed by a standby with no delegation note is refused")
+    note = q.seal(mkey, "delegation", {"standby_public_key": skey.pub, "serial": 1}, seq, cid="master")
+    client_dr.take(sd, mkey.pub, note)
+    step(run(take(notice(skey, seq, cid, "alive", signer="standby"))) == {"ok": True} and len(lines(mf)) == 2,
+         "alive signed by the delegated standby is taken (delegation note of the primary)")
+
+    # received / go: marked only for a task this client holds; recorded either way
+    os.makedirs(os.path.join(sd, "tasks", TID), mode=0o700)
+    run(take(notice(mkey, seq, cid, "received", TID)))
+    run(take(notice(mkey, seq, cid, "go", TID)))
+    rv = q.read_json(os.path.join(sd, "tasks", TID, "received.json")) or {}
+    gj = q.read_json(os.path.join(sd, "tasks", TID, "go.json")) or {}
+    step(isinstance(rv.get("received_at"), int) and isinstance(gj.get("go_at"), int) and
+         [e["data"]["type"] for e in lines(os.path.join(sd, "notices", TID + ".jsonl"))] == ["answered", "received", "go"],
+         "received -> tasks/<tid>/received.json, go -> tasks/<tid>/go.json; both recorded in notices/<tid>.jsonl")
+    other = "s-aaaa1111-r1"
+    run(take(notice(mkey, seq, cid, "go", other)))
+    step(not os.path.exists(os.path.join(sd, "tasks", other)) and len(lines(os.path.join(sd, "notices", other + ".jsonl"))) == 1,
+         "go for a task this client does not hold makes no task folder; it is only recorded")
+    for typ in ("reject", "answered", "warn_loop"):
+        run(take(notice(mkey, seq, cid, typ, "s-bbbb2222-r1", code="loop_seen" if typ == "warn_loop" else "bad_fix")))
+    got = lines(os.path.join(sd, "notices", "s-bbbb2222-r1.jsonl"))
+    step([e["data"]["type"] for e in got] == ["reject", "answered", "warn_loop"] and got[0]["data"]["code"] == "bad_fix" and
+         not os.path.exists(os.path.join(sd, "tasks", "s-bbbb2222-r1")),
+         "reject, answered and warn_loop are only recorded (with their code)")
+
+    # drop: the slice goes into barred.json, the task leaves the queue (as a withdraw); a running one is cancelled
+    cl.st["queue"].append(TID)
+    cl.st["tasks"][TID] = {"env": {}}
+    run(take(notice(mkey, seq, cid, "drop", TID, code="silent")))
+    b = cr.barred_read(sd)
+    step(TID not in cl.st["queue"] and TID not in cl.st["tasks"] and b.get(SLICE, {}).get("task_id") == TID and
+         b[SLICE].get("code") == "silent" and stat.S_IMODE(os.stat(os.path.join(sd, "barred.json")).st_mode) == 0o600,
+         "drop: the slice ID goes into barred.json (mode 600) and the task leaves the queue like a withdraw")
+    cl.st["running"] = "s-cccc3333-r2"
+    run(take(notice(mkey, seq, cid, "drop", "s-cccc3333-r2")))
+    step("s-cccc3333-r2" in cl.cancelled and "s-cccc3333" in cr.barred_read(sd), "drop of the running task cancels it (no result goes)")
+    cl.st["running"] = None
+    cl.st["queue"].append("t-old0000001")
+    run(take(notice(mkey, seq, cid, "withdraw", "t-old0000001")))
+    step("t-old0000001" not in cl.st["queue"] and len(lines(os.path.join(sd, "notices", "t-old0000001.jsonl"))) == 1,
+         "the notices of before (withdraw) work as before, and are recorded too")
+
+    # barred offer and task
+    off = {"q": "q1", "task_id": "s-7k2q9xw4-r4", "window": 1}
+    a1 = cl.take_offer(off)
+    a2 = cl.take_offer({"q": "q2", "task_id": "s-dddd4444-r1", "window": 1})
+    step(a1 is None and a2 is not None and q.loads(a2)["data"]["ready"] is True,
+         "an offer of a barred slice (another round too) is not answered at all; another slice is answered")
+    cl.offer = None
+    task = {"task_id": "s-7k2q9xw4-r5", "task_hash": "a" * 64, "name": "s", "description": "s", "needs": ["api"],
+            "files": [], "expires_at": q.now() + 600}
+    tenv = q.seal(mkey, "task", task, seq, cid="master", task_id=task["task_id"], expires_at=task["expires_at"])
+    ans = q.loads(cl.take_task({"task": tenv}))["data"]
+    step(ans["state"] == "refused" and ans["reason"] == "barred" and "s-7k2q9xw4-r5" not in cl.st["queue"],
+         "a task of a barred slice that reaches the client anyway is refused with the reason barred")
+
+    # results: kept when the broker takes them; sent again on alive when the master never said received
+    cl.nc, cl.flush_lock = FakeNC(), asyncio.Lock()
+    r1 = q.make_result("s-eeee5555-r1", "a" * 64, "pass")
+    os.makedirs(os.path.join(sd, "tasks", "s-eeee5555-r1"), mode=0o700)
+    cl.st["done"]["s-eeee5555-r1"] = {"at": q.now(), "outcome": "pass", "task_expires_at": q.now() + 600}
+    cl.st["outbox"]["s-eeee5555-r1"] = r1
+    run(c.Client._flush_outbox(cl))
+    sp = os.path.join(sd, "tasks", "s-eeee5555-r1", "sent-result.json")
+    sr = q.read_json(sp) or {}
+    step(not cl.st["outbox"] and sr.get("result") == r1 and sr.get("key") == "s-eeee5555-r1" and
+         cl.nc.sent[0][1]["kind"] == "result",
+         "a result the broker took is kept with its time (tasks/<tid>/sent-result.json)")
+    n0 = cl.resend_unreceived()
+    sr["at"] = q.now() - 700
+    q.write_json(sp, sr)
+    before = cl.flushed
+    run(take(notice(mkey, seq, cid, "alive")))
+    step(n0 == 0 and cl.st["outbox"].get("s-eeee5555-r1") == r1 and cl.flushed == before + 1,
+         "alive: a result sent more than 10 minutes ago with no received goes back into the outbox (not one sent just now)")
+    cl.st["outbox"].clear()
+    q.write_json(os.path.join(sd, "tasks", "s-eeee5555-r1", "received.json"), {"received_at": q.now()})
+    n1 = cl.resend_unreceived()
+    q.write_json(os.path.join(sd, "tasks", "s-eeee5555-r1", "received.json"), {"received_at": sr["at"] - 5})
+    os.makedirs(os.path.join(sd, "receipts"), exist_ok=True)
+    q.write_json(os.path.join(sd, "receipts", "s-eeee5555-r1.json"), {})
+    n2 = cl.resend_unreceived()
+    os.remove(os.path.join(sd, "receipts", "s-eeee5555-r1.json"))
+    cl.st["done"]["s-eeee5555-r1"]["task_expires_at"] = q.now() - q.RESULT_TTL - 10
+    n3 = cl.resend_unreceived()
+    cl.st["done"]["s-eeee5555-r1"]["task_expires_at"] = q.now() + 600
+    n4 = cl.resend_unreceived()
+    step((n1, n2, n3, n4) == (0, 0, 0, 1),
+         "no copy after a received or a receipt that came after the send, nor once the task's results stopped living; "
+         "a received older than the send does not count")
+    cl.st["outbox"].clear()
+
+    # the status command: the agreed codes only; one signed status {task_id, state}
+    good = ("claim", "ack:reject", "ask:3", "drop:ambiguous", "exhausted", "appeal:power", "claim_timeout",
+            "p:coder:m2:e3:fix:a4", "p:client-validator:m1:e2:check:a1")
+    bad = ("started", "progress", "files_received", "free text", "ask:x", "appeal:", "p:coder:m2:e3:fix", "claim ",
+           "x" * 65, "payroll.app")
+    step(all(c.check_status_code(x) == x and q.check_status({"task_id": TID, "state": x}) for x in good) and
+         all(refused(lambda x=x: c.check_status_code(x), "bad_status_code") for x in bad),
+         "status codes: the agreed forms pass (and pass the broker's check); free text, another form and this program's own states are refused")
+    cl.nc = FakeNC()
+    ans = run(cl.handle_request({"kind": "status", "task_id": TID, "code": "claim"}))
+    subj, env = cl.nc.sent[-1]
+    step(ans["ok"] and subj.endswith(".up.status") and env["kind"] == "status" and env["task_id"] == TID and
+         env["data"] == {"task_id": TID, "state": "claim"} and env["expires_at"] > q.now() + 3600,
+         "./app.sh status TASK CODE: the running client signs and sends {task_id, state: CODE}")
+    step(refused(lambda: run(cl.handle_request({"kind": "status", "task_id": TID, "code": "hello world"})), "bad_status_code"),
+         "the running client refuses a bad code too (nothing is sent)")
+    cl.nc = FakeNC(fail=True)
+    a3 = run(cl.handle_request({"kind": "status", "task_id": TID, "code": "claim"}))
+    cl.nc = FakeNC(ok=False)
+    a4 = run(cl.handle_request({"kind": "status", "task_id": TID, "code": "claim"}))
+    step(a3 == dict(a3, ok=False, rc=3) and a4["ok"] is False and "rc" not in a4,
+         "no answer from the broker: not sent (exit 3, send again); refused by the broker: exit 2")
+    py = [sys.executable, os.path.join(HERE, "client.py")]
+    p1 = subprocess.run(py + ["status", TID, "free text", "--state-dir", sd], capture_output=True, text=True)
+    p2 = subprocess.run(py + ["status", TID, "claim", "--state-dir", os.path.join(d, "nostate")], capture_output=True, text=True)
+    step(p1.returncode == 2 and "bad_status_code" in p1.stderr and p2.returncode == 3 and "does not run" in p2.stderr,
+         "the command refuses a bad code before anything (exit 2) and says when the client does not run (exit 3)")
+
+    # notices listing: decoded data, newest last; a session's passwords are not printed
+    run(take(notice(mkey, seq, cid, "session", "s-ffff6666-r1", users=[{"user": "s-1", "password": "pw-not-shown-1234"}],
+                    ready=True)))
+    o = io.StringIO()
+    with contextlib.redirect_stdout(o):
+        c.show_notices(sd)
+    allv = [json.loads(x) for x in o.getvalue().splitlines()]
+    o2 = io.StringIO()
+    with contextlib.redirect_stdout(o2):
+        c.show_notices(sd, TID, last=2)
+    two = [json.loads(x) for x in o2.getvalue().splitlines()]
+    step(len(allv) >= 10 and "pw-not-shown" not in o.getvalue() and all("to" not in x and x["signer"] in ("master", "standby")
+                                                                         for x in allv) and
+         [x["type"] for x in two] == ["go", "drop"] and two[1]["code"] == "silent",
+         "notices [TASK] [--last N]: decoded data, one JSON line each; a session's passwords are not printed")
+    loop.close()
+    return cl
+
+
+def test_health(d, cl):
+    sd = cl.dir
+    t = q.now()
+    real = c.pid_running
+    try:
+        c.pid_running = lambda p: None
+        h0 = c.health(sd, t)
+        c.pid_running = lambda p: 1234
+        q.write_json(os.path.join(sd, "status.json"), {"connected": True, "registered": True, "started": t - 100, "down_since": None})
+        q.write_json(os.path.join(sd, "master_seen.json"), {"last_alive": t - 60})
+        h1 = c.health(sd, t)
+        q.write_json(os.path.join(sd, "status.json"), {"connected": True, "registered": False, "started": t - 1000, "down_since": t - 301})
+        q.write_json(os.path.join(sd, "master_seen.json"), {"last_alive": t - 3901})
+        h2 = c.health(sd, t)
+        q.write_json(os.path.join(sd, "status.json"), {"connected": False, "registered": False, "started": t - 1000, "down_since": t - 100})
+        os.remove(os.path.join(sd, "master_seen.json"))
+        h3 = c.health(sd, t)
+        q.write_json(os.path.join(sd, "status.json"), {"connected": True, "registered": True, "started": t - 4000, "down_since": None})
+        h4 = c.health(sd, t)
+    finally:
+        c.pid_running = real
+    keys = {"client_running", "connected", "registered", "last_alive_ago_s", "master_down", "broker_down"}
+    step(set(h0) == keys and h0["client_running"] is False and h0["connected"] is False and h0["broker_down"] is None,
+         "health: a client that does not run is not connected; broker_down is unknown (null)")
+    step(h1 == {"client_running": True, "connected": True, "registered": True, "last_alive_ago_s": 60, "master_down": False,
+                "broker_down": False}, "health: connected, registered, alive a minute ago: nothing is down")
+    step(h2["broker_down"] is True and h2["master_down"] is True and h2["last_alive_ago_s"] == 3901,
+         "health: not registered for 5 minutes = broker down; no alive for 65 minutes = master down")
+    step(h3["broker_down"] is False and h3["last_alive_ago_s"] is None and h3["master_down"] is False and h4["master_down"] is True,
+         "health: down for less than 5 minutes is not yet broker down; no alive ever counts from the client's start")
+    # the running client keeps down_since in status.json
+    cl.info.update(connected=True, registered=True); cl.save()
+    s1 = q.read_json(os.path.join(sd, "status.json"))
+    cl.info.update(registered=False); cl.save()
+    s2 = q.read_json(os.path.join(sd, "status.json"))
+    step(s1["down_since"] is None and isinstance(s2["down_since"], int) and isinstance(s2["started"], int),
+         "the running client writes down_since (None while connected and registered) and started into status.json")
+
+
+def test_records(d):
+    sd = os.path.join(d, "rec")
+    step(cr.slice_of(TID) == SLICE and cr.slice_of(SLICE) == SLICE and cr.slice_of("t-0123456789") == "t-0123456789" and
+         cr.slice_of("s-abc-r") == "s-abc-r" and cr.slice_of("-r3") == "-r3",
+         "slice_of: the part before the last -r<digits>; a task id with no round is its own slice")
+    rc0, o0 = records(sd, "seen", "--slice", SLICE)
+    mode = stat.S_IMODE(os.stat(os.path.join(sd, "records.sqlite")).st_mode)
+    step(rc0 == 0 and o0["status"] == "new" and o0["next_step"] == 1 and o0["last_model"] is None and mode == 0o600,
+         "records seen: a new slice is new, next step 1 (records.sqlite is made mode 600)")
+    records(sd, "attempt", "--slice", SLICE, "--round", "3", "--model", "m2", "--effort", "e3", "--step", "1")
+    _, o1 = records(sd, "seen", "--slice", TID)
+    records(sd, "failure", "--slice", SLICE, "--step", "1", "--model", "m2", "--effort", "e3", "--cause", "critical_bug")
+    _, o2 = records(sd, "seen", "--slice", SLICE)
+    records(sd, "attempt", "--slice", SLICE, "--round", "4", "--model", "m2", "--effort", "e4", "--step", "2")
+    rc3, o3 = records(sd, "failure", "--slice", SLICE, "--step", "2", "--model", "m2", "--effort", "e4", "--cause", "reject")
+    _, o4 = records(sd, "seen", "--slice", SLICE)
+    step(o1["status"] == "working" and o2["status"] == "failed" and o2["next_step"] == 2 and o2["last_model"] == "m2" and
+         rc3 == 0 and o3["next_step"] == 3 and o4["next_step"] == 3 and o4["last_effort"] == "e4" and o4["failures"] == 2,
+         "attempt -> working; failure -> failed, next step one above the highest failed step, last model and effort")
+    records(sd, "exhausted", "--slice", SLICE)
+    records(sd, "failure", "--slice", SLICE, "--step", "3", "--model", "m3", "--effort", "e1", "--cause", "late")
+    _, o5 = records(sd, "seen", "--slice", SLICE)
+    step(o5["status"] == "exhausted", "exhausted stays exhausted (a later failure does not undo it)")
+    records(sd, "bar", "--slice", "s-gggg7777")
+    _, o6 = records(sd, "seen", "--slice", "s-gggg7777")
+    cr.bar_add(sd, "s-hhhh8888", "s-hhhh8888-r1", "silent")
+    _, o7 = records(sd, "seen", "--slice", "s-hhhh8888")
+    step(o6["status"] == "barred" and "s-gggg7777" in cr.barred_read(sd) and o7["status"] == "barred",
+         "bar: barred in the records and in barred.json (the running client refuses its offers); a drop the client "
+         "kept in barred.json shows as barred too")
+    records(sd, "attempt", "--slice", "s-iiii9999", "--round", "1", "--model", "m1", "--effort", "e1", "--step", "1")
+    rc8, o8 = records(sd, "done", "--slice", "s-iiii9999", "--outcome", "pr_sent")
+    _, o9 = records(sd, "seen", "--slice", "s-iiii9999")
+    rce, oe = records(sd, "event", "--kind", "progress", "--slice", SLICE, "--code", "p:coder:m2:e3:fix:a4", "--note",
+                      "coder at step two")
+    step(rc8 == 0 and o9["status"] == "new" and rce == 0 and oe["ok"], "done ends the work (no failure: new again); event keeps a coded line and a short note")
+    bads = [records(sd, "event", "--kind", "x", "--slice", SLICE, "--note", "n" * 201),
+            records(sd, "event", "--kind", "x", "--slice", SLICE, "--note", "-----BEGIN PRIVATE KEY-----"),
+            records(sd, "event", "--kind", "free text", "--slice", SLICE),
+            records(sd, "seen", "--slice", "a b"),
+            records(sd, "attempt", "--slice", SLICE, "--round", "0", "--model", "m", "--effort", "e", "--step", "1"),
+            records(sd, "failure", "--slice", SLICE, "--step", "1", "--model", "m", "--effort", "e")]
+    step([b[1].get("code") for b in bads] == ["bad_note", "bad_note", "bad_kind", "bad_slice", "bad_round", "missing_cause"] and
+         all(b[0] == 2 for b in bads),
+         "refused with a code (exit 2): a note over 200 characters or key-like, free text as a code, a bad slice ID, a bad number, a missing field")
+    rq, oq = records(sd, "query", "--sql", "SELECT slice, step, cause FROM failures ORDER BY id")
+    n_before = len(oq["rows"])
+    w = [records(sd, "query", "--sql", s)[1].get("code") for s in (
+        "DELETE FROM failures", "SELECT 1; DELETE FROM failures", "WITH x AS (SELECT 1) DELETE FROM failures",
+        "WITH x AS (SELECT 1) INSERT INTO bars VALUES ('s-x', 1)", "ATTACH DATABASE '/tmp/x' AS y")]
+    _, oq2 = records(sd, "query", "--sql", "SELECT COUNT(*) FROM failures")
+    step(rq == 0 and oq["columns"] == ["slice", "step", "cause"] and oq["rows"][0] == [SLICE, 1, "critical_bug"] and
+         w[0] == "not_select" and w[1] == "not_select" and w[2] == "bad_query" and w[3] == "bad_query" and
+         w[4] == "not_select" and oq2["rows"] == [[n_before]],
+         "query: one SELECT on the file opened read-only; a write, a second statement or ATTACH is refused and changes nothing")
+    p = subprocess.run([sys.executable, os.path.join(HERE, "client_records.py"), "seen", "--slice", SLICE],
+                       capture_output=True, text=True, env=dict(os.environ, QNX_STATE_DIR=sd))
+    step(p.returncode == 0 and p.stdout.count("\n") == 1 and json.loads(p.stdout)["status"] == "exhausted",
+         "client_records.py prints ONE line of JSON and finds the state directory in QNX_STATE_DIR")
+
+
+def test_app(d):
+    """./app.sh with a throwaway config: status alone is the service status; status TASK CODE, health, notices, records."""
+    root = os.path.dirname(HERE)
+    sd = os.path.join(d, "app-state")
+    os.makedirs(sd, mode=0o700)
+    conf = os.path.join(d, "app.env")
+    with open(conf, "w") as f:
+        f.write("QNX_HOME=%s\nQNX_KEY_FILE=%s\nQNX_STATE_DIR=%s\nQNX_CAPS=api\nQNX_NS_PID_FILE=\nQNX_PYTHON=%s\n" % (
+            d, os.path.join(d, "key.json"), sd, sys.executable))
+    env = dict(os.environ, QNX_CONFIG=conf)
+    sh = lambda *a: subprocess.run([os.path.join(root, "app.sh")] + list(a), capture_output=True, text=True, env=env, cwd=root)
+    s0, s1, h, n, r = sh("status"), sh("status", TID, "claim"), sh("health"), sh("notices"), sh("records", "seen", "--slice", SLICE)
+    s2 = sh("status", TID, "free text")
+    with open(os.path.join(root, "VERSION")) as f:
+        ver = f.read().strip()
+    step("app: coder-client version 1.6.0" in s0.stdout and "client: stopped" in s0.stdout and
+         s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
+         "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
+    step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
+         r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
+         "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
+    step(ver == "1.6.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.CLIENT_VERSION),
+         "version 1.6.0 (VERSION); the client announces coder-1.6 (a short code)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--dir", required=True)
+    d = os.path.abspath(ap.parse_args().dir)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, mode=0o700)
+    try:
+        cl = test_notices(d)
+        test_health(d, cl)
+        test_records(d)
+        test_app(d)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        step(False, "self-test stopped: %s %s" % (type(e).__name__, str(e)[:160]))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    print("RESULT: %s (client 1.6 self-test, %d of %d steps)" % ("PASS" if all(RES) else "FAIL", sum(RES), len(RES)))
+    sys.exit(0 if all(RES) else 1)
+
+
+if __name__ == "__main__":
+    main()

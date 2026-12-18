@@ -1,4 +1,4 @@
-# coder-client: the coder client app (1.5.0, from the qnx-client app 1.4)
+# coder-client: the coder client app (1.6.0, from the qnx-client app 1.4)
 
 A client connects to the broker with the key file it got from the user, pins the broker's certificate authority
 and the master's public key (both are inside the key file), announces its coded capabilities and repeats the
@@ -28,6 +28,32 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
   publishes this client's own result repo as before.
 - **New release hash.** `tools/client.py` changed, so the release hash in a contributor's key file must be the coder
   client's: `./install.sh` prints it (or `python3 tools/client.py release-hash`).
+
+## Coder client 1.6.0: keeping the channel open, barred slices, the supervisor's tools
+
+- **The master's new notices** (signed by the master or its delegated standby, as every notice): `alive` (the master is
+  up; it names no task, `task_id` ""), `received` (a result reached the master), `go` (the go-ahead to code a claimed
+  task), `reject`, `answered`, `drop`, `warn_loop`; a notice may carry one short `code`, nothing else. Every accepted
+  notice (the old ones too) is kept as its signed envelope in `<state>/notices/<task_id>.jsonl` (`_master.jsonl` for
+  `alive`), mode 600. `alive` writes `<state>/master_seen.json {"last_alive": T}` and sends again every result the
+  broker took more than 10 minutes ago that the master never confirmed (no `received` and no receipt since; the master
+  counts only the first copy). `received` writes `tasks/<id>/received.json {"received_at": T}`, `go` writes
+  `tasks/<id>/go.json {"go_at": T}` (only for a task this client holds). `drop` adds the task's slice to
+  `<state>/barred.json` and stops the task like a withdraw. `reject`, `answered`, `warn_loop` are only recorded:
+  the client supervisor acts on them.
+- **Barred slices** (`barred.json`, slice ID = the task id without its `-r<round>`): an offer of a barred slice is
+  not answered at all; a task of one that comes anyway is refused with the reason `barred`.
+- **`./app.sh status TASK_ID CODE`**: the client supervisor's status code, signed and sent by the running client
+  (claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, claim_timeout, p:ROLE:mN:eN:STEP:aN; nothing
+  else). `./app.sh status` alone is still the service status. **`./app.sh notices [TASK_ID] [--last N]`**: the
+  recorded notices, decoded. **`./app.sh health`**: one JSON line (client_running, connected, registered,
+  last_alive_ago_s, master_down after 65 minutes with no alive, broker_down after 5 minutes not connected or not
+  registered). **`./app.sh records ...`**: the supervisor's own records by slice ID (`tools/client_records.py`,
+  `<state>/records.sqlite`).
+- The client announces `coder-1.6`. **New release hash**: `tools/client.py` changed and `tools/client_records.py`
+  and `tools/client_selftest16.py` are new, so the release hash is new: a key file that names the 1.5.0 hash
+  (`client_release_sha256`) is refused (`release_mismatch`) until the user puts the 1.6.0 hash into it
+  (`./install.sh` prints it, or `python3 tools/client.py release-hash`).
 
 ## Quick start A: container (the lab does exactly this, see `../README.md`)
 
@@ -74,6 +100,10 @@ then `./app.sh keylist send`. For a lab client the master makes a throwaway key 
 | `connect-test [KEYFILE]` | one connection with the key file: PASS when the broker accepts the key |
 | `result TASK_ID --repo OWNER/NAME [--outcome pass\|fail\|blocked\|error] [--note TEXT]` | (1.2.0, a fixer) the signed result of a task that waits for its fixer; for a task that is done already (e.g. passed by the runner) a LATER result that names the fix repo. Exit 0 = acknowledged by the broker (or kept in the outbox), 2 = refused (`bad_fix_repo`, `bad_note`, `unknown_task`, `nothing_new`, `runner_busy`, `no_fix_repo`). (1.2.1) The FIRST result of a task by its fixer names the fix repo when it is a pass (`no_fix_repo` otherwise); `--outcome fail|blocked|error` may leave `--repo` out, then `--note` says why. (1.2.2) Without `--outcome` the first result is a pass; a LATER result keeps the outcome the task has (the last one sent: `outcome blocked (kept)`), so a note alone never turns a result into a pass; a later `--outcome pass` of a task that ended fail/blocked/error names its fix repo (`no_fix_repo`); `no_outcome` when the task has no outcome to keep (a task the master withdrew; sheet X5-07). A later pass without `--repo` is taken when an earlier result of the task named a fix repo already (that repo counts; the master's follow-up then names no repo). A result with `--outcome` on a withdrawn task is sent and the master refuses it (`not_open`, a rejected receipt) |
 | `progress TASK_ID TEXT` | (1.2.0, a fixer) one short line about the work: sent at once and kept as the answer to the master's `ask-progress` |
+| `status TASK_ID CODE` | (1.6.0, the client supervisor) one signed status code of the agreed forms; exit 0 = acknowledged by the broker, 2 = refused (`bad_status_code`, or by the broker), 3 = not sent (the client does not run, or the broker did not answer: send it again) |
+| `notices [TASK_ID] [--last N]` | (1.6.0) the master's notices this client accepted, decoded data only, one JSON line each (a session's passwords are not printed) |
+| `health` | (1.6.0) one JSON line: `client_running`, `connected`, `registered`, `last_alive_ago_s`, `master_down`, `broker_down` (null when the client does not run) |
+| `records seen\|attempt\|failure\|exhausted\|bar\|done\|event\|query ...` | (1.6.0) the client supervisor's records keyed by slice ID: one JSON line each (`tools/client_records.py --help`) |
 
 ### A fixer behind the client (apps 1.2.0)
 
@@ -94,8 +124,10 @@ master compares only outcome, steps and findings between two results of one task
 ## State (all under `QNX_STATE_DIR`, restart-safe)
 
 `state.json` (queue, task at work, done, results not yet acknowledged), `status.json` (connected, registered,
-announces), `seq.json` (sequence numbers never go back), `tasks/<id>/` (task.json, files/, result.json),
-`receipts/`, `client.log` (connect, announce answer, task taken / started / done, reconnect), `app.log`.
+announces; 1.6: `started`, `down_since`), `seq.json` (sequence numbers never go back), `tasks/<id>/` (task.json,
+files/, result.json; 1.6: `sent-result.json`, `received.json`, `go.json`), `receipts/`, (1.6) `notices/`,
+`master_seen.json`, `barred.json`, `records.sqlite`, `client.log` (connect, announce answer, task taken / started /
+done, reconnect), `app.log`.
 A task cut off by a restart runs again first; a finished task is never run twice.
 
 `status.json` is what the RUNNING client wrote last (`pid`, `written` = the clock of that write). Every run writes
