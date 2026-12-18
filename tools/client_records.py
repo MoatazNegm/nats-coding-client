@@ -28,6 +28,10 @@ prints ONE line of JSON ({"ok": false, "code": ...} and exit code 2 when it is r
   event --kind KIND --slice ID [--code C] [--note TEXT]   any other supervisor step (note: at most 200 characters,
                                          one line, local only)
   query --sql "SELECT ..."               read-only (the file is opened mode=ro); one SELECT or WITH statement only
+  wake [--helpers DIR] [--begin]         (1.6.3) is the supervisor needed now? {"wake", "why": [codes], "in_work"};
+                                         exit 0 when needed, 1 when not. --begin: the first step of a supervisor's
+                                         pass (marks what is there now as seen, in <state dir>/wake.json). Never
+                                         prints notice text.
 
 The slice ID is the opaque token of the master (s-7k2q9xw4); a broker task id (s-7k2q9xw4-r3) given by mistake is
 taken as its slice (slice_of). The state directory: --state-dir, else $QNX_STATE_DIR.
@@ -269,10 +273,133 @@ def query(state_dir, sql):
             "truncated": len(rows) > QUERY_ROWS}
 
 
+# ---------- (1.6.3) wake: is the client supervisor needed now? ----------
+
+WAKE_FILE = "wake.json"      # what the last pass saw (this node only)
+WAKE_REPORT = 1500           # while a task is in work: a pass every 25 to 30 minutes (the p: status every 30 minutes)
+WAKE_DAILY = 86400           # the daily skill and app update
+WAKE_UNSTARTED = 600         # a helper asked for and not started after 10 minutes: the manager is not watching
+WAKE_STALL = 1200            # a helper with no status.log line for 20 minutes is stalled
+HELPER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+
+
+def helper_marks(hdir, t):
+    """One mark per helper folder that needs the supervisor: finished (done or ended), stalled, or never started."""
+    out = []
+    if not hdir or not os.path.isdir(hdir):
+        return out
+    for name in sorted(os.listdir(hdir)):
+        f = os.path.join(hdir, name)
+        if not os.path.isdir(f) or not HELPER_RE.match(name):
+            continue
+        has = lambda n: os.path.exists(os.path.join(f, n))
+        if has("done") or has("ended"):
+            out.append(name + ":end")
+        elif not has("started"):
+            if has("request.md") and t - os.path.getmtime(os.path.join(f, "request.md")) > WAKE_UNSTARTED:
+                out.append(name + ":unstarted")
+        else:
+            last = max(os.path.getmtime(os.path.join(f, n)) for n in ("started", "status.log") if has(n))
+            if t - last > WAKE_STALL:
+                out.append(name + ":stall")
+    return out
+
+
+def notice_counts(sd):
+    """Notices per file (notices/<task>.jsonl); in _master.jsonl the routine `alive` lines are not counted."""
+    nd, out = os.path.join(sd, "notices"), {}
+    try:
+        names = [n for n in os.listdir(nd) if n.endswith(".jsonl")]
+    except OSError:
+        return out
+    for n in names:
+        k = 0
+        try:
+            with open(os.path.join(nd, n)) as f:
+                for line in f:
+                    if n == "_master.jsonl":
+                        try:
+                            d = (json.loads(line).get("data") or {})
+                        except (ValueError, AttributeError):
+                            continue
+                        if not isinstance(d, dict) or d.get("type") == "alive":
+                            continue
+                    k += 1
+        except OSError:
+            continue
+        out[n[:-6]] = k
+    return out
+
+
+def tasks_now(sd, t):
+    """(hand-overs, tasks in work): each tasks/<T>/handoff.json as "T:run"; in work = a hand-over the running client
+    still holds, with no result.json or giveup.json yet, before its deadline."""
+    st = read_json(os.path.join(sd, "state.json")) or {}
+    held = st.get("tasks") if isinstance(st.get("tasks"), dict) else {}
+    hand, work = [], 0
+    try:
+        names = sorted(os.listdir(os.path.join(sd, "tasks")))
+    except OSError:
+        names = []
+    for tid in names:
+        td = os.path.join(sd, "tasks", tid)
+        h = read_json(os.path.join(td, "handoff.json")) if ID_RE.match(tid) else None
+        if not isinstance(h, dict):
+            continue
+        hand.append("%s:%s" % (tid, h.get("run", "")))
+        dl = h.get("deadline")
+        if (tid in held and not os.path.exists(os.path.join(td, "result.json")) and
+                not os.path.exists(os.path.join(td, "giveup.json")) and (not isinstance(dl, int) or t < dl)):
+            work += 1
+    return hand, work
+
+
+def wake(sd, hdir=None, begin=False, t=None):
+    """Is the client supervisor needed now? Codes only, never notice text: `handoff:N` (a new hand-over), `notices:N`
+    (new notices from the master, the routine alive left out), `helpers:N` (a helper ended, stalled or was never
+    started), `health` (the broker or the master went down), `report` (a task in work and no pass for 25 minutes:
+    the 30-minute p: status), `daily`. --begin (the first step of a pass) marks what is there now as seen."""
+    t = t or int(time.time())
+    w = read_json(os.path.join(sd, WAKE_FILE)) or {}
+    why = []
+    hand, work = tasks_now(sd, t)
+    nh = [x for x in hand if x not in set(w.get("handoffs") or [])]
+    if nh:
+        why.append("handoff:%d" % len(nh))
+    nc, seen_n = notice_counts(sd), w.get("notices") or {}
+    new_n = sum(max(0, k - int(seen_n.get(f, 0) or 0)) for f, k in nc.items())
+    if new_n:
+        why.append("notices:%d" % new_n)
+    hm = helper_marks(hdir, time.time())
+    nhm = [x for x in hm if x not in set(w.get("helpers") or [])]
+    if nhm:
+        why.append("helpers:%d" % len(nhm))
+    try:
+        from client import health
+        hl = health(sd, t)
+    except Exception:
+        hl = {}
+    down = sorted(k for k in ("broker_down", "master_down") if hl.get(k) is True)
+    if [x for x in down if x not in set(w.get("down") or [])]:
+        why.append("health")
+    if work and t - int(w.get("pass", 0) or 0) >= WAKE_REPORT:
+        why.append("report")
+    if t - int(w.get("daily", 0) or 0) >= WAKE_DAILY:
+        why.append("daily")
+    if begin:
+        w.update(handoffs=hand, notices=nc, helpers=hm, down=down, **{"pass": t})
+        if "daily" in why:
+            w["daily"] = t
+        write_json(os.path.join(sd, WAKE_FILE), w, mode=0o600)
+    return {"wake": bool(why), "why": why, "in_work": work}
+
+
 def run(a):
     sd = state_dir_of(a)
     if a.cmd == "query":
         return query(sd, a.sql)
+    if a.cmd == "wake":
+        return wake(sd, a.helpers, a.begin)
     slc = slice_arg(a.slice)
     db = open_db(sd)
     try:
@@ -344,7 +471,7 @@ def run(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["seen", "attempt", "failure", "exhausted", "bar", "done", "event", "query", "usage",
-                                    "totals"])
+                                    "totals", "wake"])
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--slice")
     ap.add_argument("--round", type=int)
@@ -363,9 +490,11 @@ def main(argv=None):
     ap.add_argument("--tokens", type=int)
     ap.add_argument("--seconds", type=int)
     ap.add_argument("--out")
+    ap.add_argument("--helpers", help="wake: the helpers folder")
+    ap.add_argument("--begin", action="store_true", help="wake: the first step of a pass (marks what is there as seen)")
     a = ap.parse_args(argv)
     try:
-        if a.cmd != "query" and not a.slice:
+        if a.cmd not in ("query", "wake") and not a.slice:
             raise Refused("bad_slice", "--slice ID is required")
         need = {"attempt": ("round", "model", "effort", "step"), "failure": ("step", "model", "effort", "cause"),
                 "done": ("outcome",), "event": ("kind",), "query": ("sql",),
@@ -380,8 +509,8 @@ def main(argv=None):
     except sqlite3.DatabaseError as e:
         print(json.dumps({"ok": False, "code": "db_error", "detail": str(e)[:160]}, sort_keys=True))
         return 2
-    print(json.dumps(out, sort_keys=True))
-    return 0
+    print(json.dumps(dict(ok=True, **out) if a.cmd == "wake" else out, sort_keys=True))
+    return 0 if a.cmd != "wake" or out.get("wake") else 1     # (1.6.3) wake: exit 0 only when needed
 
 
 if __name__ == "__main__":

@@ -278,3 +278,18 @@ newer VERSION is skipped.
   `scripts/app-update.sh client-supervisor STATE_DIR` and restarts the container.
 - **Helpers through files**: a supervisor that runs as a subagent asks its manager for helpers through
   `helpers/<ID>/` in its state folder; the manager follows `skills/client-supervisor/MANAGER.md`.
+
+## The supervisor wakes only when needed (1.6.3)
+
+- The client supervisor no longer runs all the time. Its manager starts it for one pass when
+  `./app.sh records wake --helpers HELPERS` exits 0, and the pass ends when the work in front of it is done. So it
+  costs nothing while nothing happens.
+- The manager runs that check at once when something changes in the client's `notices/` or `tasks/` folders or in
+  the helpers folder (a file watch; it never reads those files), every 10 minutes by a timer, and right after each
+  run. One run at a time.
+- The check wakes the supervisor for: a new hand-over (`handoff`); a new notice from the master, the routine `alive`
+  left out (`notices`); a helper that ended, stalled or was never started (`helpers`); the broker or the master gone
+  down (`health`); the 30-minute progress status while a task is in work (`report`); the daily update (`daily`).
+  It prints codes only.
+- The coder and the validator are always helpers through files now, so they keep working between passes. Rules:
+  `skills/client-supervisor/SKILL.md` section 2 and `MANAGER.md` section 1.

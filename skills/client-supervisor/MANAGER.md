@@ -6,12 +6,24 @@ them. You never do the supervisor's work or a helper's work yourself.
 
 The helpers folder is `helpers/` in the client supervisor's skill state folder (the set-up names its full path).
 
-## 1. Keep the supervisor running
+## 1. Wake the supervisor only when it is needed (client 1.6.3)
 
-- The supervisor listens to the client app all the time.
-  Never end its run, never ask it to finish, and never wait for it to hand back.
-- If its run ends anyway (an error, a limit, a restart of your own session), start it again at once with the same
-  brief and the same skill, and write one line `<UTC time> supervisor restarted` to `helpers/manager.log`.
+The supervisor does not run all the time: it does one pass and ends. You start it when the client app says it is
+needed, so it costs nothing while nothing happens.
+
+- **The check:** from the client app's directory, `./app.sh records wake --helpers HELPERS` (HELPERS: the full path
+  of the helpers folder). Exit 0: the supervisor is needed. Exit 1: nothing to do. It prints one JSON line of codes
+  only (why it is needed); you need nothing from it but the exit code.
+- **When to run the check:**
+  - at once, each time something changes in the client's `notices/` or `tasks/` folders (in its state folder) or in
+    the helpers folder (a file watch). Watch only THAT they changed: never read the notices or the task files;
+  - every 10 minutes by a timer, whatever happened: it catches what never writes a file (a helper that stalled, the
+    broker or the master gone down, the 30-minute progress status);
+  - once more right after each supervisor run ends.
+- **One at a time:** when the check says needed and no supervisor run is going, start one (the same brief and skill
+  every time) and write one line `<UTC time> supervisor started` to `helpers/manager.log`. While one is running,
+  start no other: what came in meanwhile is still there for the check after it ends.
+- If a run ends with an error, the next check starts a new one. Never ask it to keep running or to wait.
 
 ## 2. Every minute: look at the helpers folder
 

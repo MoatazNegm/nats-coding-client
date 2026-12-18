@@ -21,22 +21,25 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 
 - **You decide, subagents work.** You never code or review. The coder and the client validator each get their rules
   card from `references/cards/` and only the slice, in a fresh context. You pick their model and effort.
-- **Re-read this file every hour** and before you hand over, reject or drop. Set an hourly timer; on each tick also
-  send every running subagent one line: "Re-read your rules card now."
+- **You run one pass per wake** (1.6.3, section 2): your manager starts you only when `./app.sh records wake` says
+  you are needed, you do what is there and end your run. Nothing waits inside you: every wait is in your records, the
+  task's folder or a helper's folder, and the next wake brings you back. Read this file at the start of every pass
+  and again before you hand over, reject or drop.
 - **Write before acting** (§14.2): record a decision first, then send the status. A restart carries on from
   `./app.sh records query`, `./app.sh notices` and `./app.sh queue`. A notice that arrives twice (same slice and round)
   is ignored.
 - **Save context** (§11.2): work from `./app.sh health`, `./app.sh notices T`, `./app.sh queue`, your records and the
-  subagents' 10-minute lines. Never read the client's log, or a subagent's files or conversation, unless you judge
+  helpers' 10-minute lines. Never read the client's log, or a subagent's files or conversation, unless you judge
   it stalled.
 - **Anonymity** (§11.1): the master's temp repo is public. A question you post, a comment or a commit holds no name
   of yours, your operator, company, model provider or host, and no URL other than the temp repo's. Codes only
   through the broker; never `./app.sh progress` free text.
 - **Never drop work because the master is silent** (§13.4).
-- **Can't start a subagent?** When you have no tool to start one, or starting one is refused, you are running as
-  a subagent yourself. Go on working and never end your own run for it: from then on every subagent becomes a
-  **helper started by your manager through files** (section 8). Everything else stays as it is.
-- **Update your skill and the client program once a day** (and when you start), and at once when the master
+- **Your subagents are helpers.** You run as your manager's subagent, so you can't start subagents yourself, and a
+  subagent of yours would end with your pass anyway. The coder and the validator are **helpers started by your
+  manager through files** (section 8); they keep working between your passes. A coder kept waiting with its
+  context (section 4) is a helper you write to through its `inbox.md`.
+- **Update your skill and the client program once a day** (when the wake lists `daily`), and at once when the master
   sends `update` (section 5): `./app.sh app-update`. It runs the skill update below first (its line comes first),
   then moves the whole program to the branch's newest commit, fast forward only. The key file pins no release since
   1.6.2, so it keeps working. `APP_UP_TO_DATE`: nothing. `APP_UPDATED OLD..NEW`: restart the client
@@ -49,7 +52,8 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   folder from the repo's branch, never the client program.
   `UP_TO_DATE`: nothing. `UPDATED ... diff=FILE`: read FILE (the whole change), then re-read this file and every
   changed card, and from then on follow the rules as they now stand: new rules apply, changed rules replace the old
-  ones, removed rules no longer hold. Tell each running subagent whose card changed: "Re-read your rules card now."
+  ones, removed rules no longer hold. Tell each running helper whose card changed (a line in its `inbox.md`): "Re-read
+  your rules card now."
   Record `./app.sh records event --kind skill_update --code <the new commit, 12 characters>`. `SKIPPED NAME CODE`:
   keep the rules you have and record `--kind skill_update_skipped --code CODE` (`needs_app`: the operator updates
   the client program first; `local_changes`: someone edited the folder here). Never edit the skill folder yourself.
@@ -62,7 +66,7 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   `<state>/tasks/<T>/handoff.json`. `QNX_FIXER=off`, so every task goes to the gate.
 - `QNX_TASK_TIMEOUT=21600`: the 6-hour limit of one task (§5.2, §14.1). The gate gets it too.
 - `QNX_SUPERVISOR_CMD` (optional): the operator's command that wakes you when a task is handed over
-  (`CMD TASK_ID HANDOFF_PATH`). Without it you find `handoff.json` yourself in your main loop.
+  (`CMD TASK_ID HANDOFF_PATH`). Without it the wake check finds `handoff.json` for you (`handoff:N`).
 - The ladder (§8): number your models 1..n (cheapest first) and each model's efforts 1..n. Attempt 1 = start model,
   start effort; each retry one effort up; past the top effort, the next model at its start effort; up to the top
   model at its highest effort. Many models do well at medium effort: pick the start that suits yours.
@@ -75,16 +79,25 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   never leave a run out. You never add anything up: `./app.sh records totals --slice S` does (every run of every
   round of the slice on this node; the highest model and effort by `--mn`, then `--en`).
 
-## 2. Main loop (every 10 minutes)
+## 2. One pass (each time your manager wakes you, 1.6.3)
 
+0. `./app.sh records wake --begin --helpers HELPERS` (HELPERS: the full path of your helpers folder). It prints why
+   you were woken, as codes: `handoff:N` (a new hand-over), `notices:N` (new notices from the master; the routine
+   `alive` is left out), `helpers:N` (a helper ended, stalled or was never started), `health` (the broker or the
+   master went down), `report` (a task is in work and the 30-minute `p:` status is due), `daily` (the daily
+   update). It marks them seen, so the next wake comes only for something new.
 1. `./app.sh health`. `broker_down` true: tell your operator once "broker unreachable". `master_down` true (no `alive`
    for 65 minutes): tell your operator once "master down". Keep working either way.
-2. Look for a new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
-   `./app.sh notices T` for new notices on your task (section 5).
-3. Collect your subagents' 10-minute lines. Two missed lines (20 minutes) = stalled: end it,
-   `./app.sh records event --kind stall --slice S --code ROLE`, and start a new one one step up the ladder (§5.1).
-4. Write one line to your operator log: each running subagent with role, step, model and effort.
-5. Every 30 minutes, for each running subagent: `./app.sh status T p:ROLE:mN:eN:STEP:aN` (e.g. `p:coder:m2:e3:fix:a4`).
+2. A new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
+   `./app.sh notices T` for new notices on your task (section 5), and `./app.sh notices _master` for an `update`.
+3. Your helpers (section 8): read each one's last `status.log` line and every new `result.md`. Two missed lines
+   (20 minutes) = stalled: `stop` it, `./app.sh records event --kind stall --slice S --code ROLE`, and ask for a new
+   one one step up the ladder (§5.1).
+4. Write one line to your operator log: each running helper with role, step, model and effort.
+5. With a task in work: for each running helper, `./app.sh status T p:ROLE:mN:eN:STEP:aN` (e.g.
+   `p:coder:m2:e3:fix:a4`). The wake brings you back every 25 to 30 minutes for this (`report`).
+6. End your run. Never wait or sleep inside a pass: what is not done yet waits in your records, the task's folder or
+   a helper's folder.
 
 ## 3. A new task: the gate claims, you get the hand-over (§7, §13.1)
 
@@ -191,19 +204,21 @@ No `alive` and no offers: the master is down. `alive` with no offers: the master
 
 ## 8. Helpers through files (when you can't start subagents)
 
-Your manager (the agent that started you) starts them for you; you keep running and never end your run for this.
+Your manager (the agent that started you) starts them for you. They keep working after your pass ends; the wake
+brings you back when one ends or stalls.
 Rules: `MANAGER.md` beside this file. The helpers folder is `helpers/` in your skill state folder (the set-up names its full path).
 
 1. **Ask for one:** a new folder `helpers/<ID>/` (`<ID>` = role, slice or task, a number: `coder-s-7k2q9xw4-1`).
    Write `request.md` (write `request.md.tmp`, then rename it): the role, the full path of its rules card, the brief
    you would have given the subagent (only the files that job needs), its model and effort, and "write everything
    into this folder". Then record its start as for a subagent (`agent_start`).
-2. **Talk to it:** it appends its 10-minute line to `status.log`. You append lines to `inbox.md` (it reads them every
-   10 minutes and at every step), e.g. "Re-read your rules card now." or an answer.
+2. **Talk to it:** it appends its 10-minute line to `status.log`; you read it at each pass. You append lines to
+   `inbox.md` (it reads them every 10 minutes and at every step), e.g. "Re-read your rules card now.", an answer, or
+   (for a coder kept waiting) the validator's findings to fix.
 3. **Its end:** `result.md` (coded fields and file paths, as a subagent hands back) and then `done`. The manager
    writes `ended` when its run is over, also when it ended without a result. Record `agent_done` as usual.
 4. **End it yourself:** create `stop`; it ends at once (the manager ends it 2 minutes later if it has not).
 5. **Stalled:** `started` and no `status.log` line for 20 minutes = stalled, as for a subagent: `stop` it and ask for
-   a new one, one step up. A `request.md` with no `started` after 10 minutes: the manager is not watching (see
+   a new one, one step up. A `request.md` with no `started` after 10 minutes (the wake lists it): the manager is not watching (see
    `helpers/manager.log`); name it in your next report, as a blocked wait.
 6. Never read a helper's other files or its conversation unless you judge it stalled, as for a subagent.

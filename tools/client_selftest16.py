@@ -449,15 +449,61 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.6.2" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.6.3" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.6.2" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.6.3" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.6.2 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.6.3 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+
+
+def test_wake(d):
+    """(1.6.3) records wake: when the client supervisor is needed, in codes only."""
+    import re
+    sd = os.path.join(d, "wake")
+    hd = os.path.join(sd, "helpers")
+    os.makedirs(os.path.join(sd, "notices"))
+    os.makedirs(hd)
+    codes = re.compile(r"^[a-z]+(:[0-9]+)?$")
+    rc, a = records(sd, "wake", "--helpers", hd)
+    records(sd, "wake", "--helpers", hd, "--begin")
+    rc2, b = records(sd, "wake", "--helpers", hd)
+    step(rc == 0 and a.get("why") == ["daily"] and rc2 == 1 and b.get("wake") is False,
+         "wake: the first check asks for the daily update; after a pass began, nothing is needed (exit 1)")
+    def add(name, typ, text=""):
+        with open(os.path.join(sd, "notices", name + ".jsonl"), "a") as f:
+            f.write(json.dumps({"data": {"type": typ, "task_id": "", "code": text}, "cid": "master"}) + "\n")
+    add("_master", "alive")
+    _, al = records(sd, "wake", "--helpers", hd)
+    add(TID, "reject", "critical_bug")
+    add("_master", "update")
+    rc3, n = records(sd, "wake", "--helpers", hd)
+    step(al.get("wake") is False and rc3 == 0 and n.get("why") == ["notices:2"] and
+         all(codes.match(x) for x in n["why"]) and "critical_bug" not in json.dumps(n),
+         "wake: the routine alive wakes no one; a notice for a task and an update do (codes only)")
+    records(sd, "wake", "--helpers", hd, "--begin")
+    td = os.path.join(sd, "tasks", TID)
+    os.makedirs(td)
+    q.write_json(os.path.join(td, "handoff.json"), {"task_id": TID, "run": "ab12cd34", "deadline": q.now() + 3600})
+    q.write_json(os.path.join(sd, "state.json"), {"tasks": {TID: {}}})
+    os.makedirs(os.path.join(hd, "coder-" + SLICE + "-1"))
+    open(os.path.join(hd, "coder-" + SLICE + "-1", "done"), "w").close()
+    _, h = records(sd, "wake", "--helpers", hd)
+    records(sd, "wake", "--helpers", hd, "--begin")
+    _, h2 = records(sd, "wake", "--helpers", hd)
+    w = q.read_json(os.path.join(sd, "wake.json"))
+    w["pass"] -= 1600
+    q.write_json(os.path.join(sd, "wake.json"), w)
+    _, r = records(sd, "wake", "--helpers", hd)
+    open(os.path.join(td, "result.json"), "w").close()
+    _, r2 = records(sd, "wake", "--helpers", hd)
+    step(h.get("why") == ["handoff:1", "helpers:1"] and h.get("in_work") == 1 and h2.get("wake") is False and
+         r.get("why") == ["report"] and r2.get("wake") is False,
+         "wake: a new hand-over and a finished helper wake the supervisor once; a task in work brings a pass every "
+         "25 to 30 minutes (the p: status), and no more once its result is written")
 
 
 def main():
@@ -472,6 +518,7 @@ def main():
         test_records(d)
         test_done(d)
         test_app(d)
+        test_wake(d)
     except Exception as e:
         import traceback
         traceback.print_exc()
