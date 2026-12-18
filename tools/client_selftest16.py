@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """client_selftest16 (coder client 1.6): proves the 1.6 parts of the client without a broker, in a throwaway directory:
-the new notices (alive, received, go, reject, answered, drop, warn_loop) and their records, a result sent again on
-`alive`, barred slices (offer, task), the status command and its codes, health, the notices listing, and
-client_records. The keys here are throwaway keys made for this test only. Prints PASS/FAIL per step and RESULT;
+the new notices (alive, received, go, reject, answered, drop, warn_loop, done_ask) and their records, a result sent again on
+`alive`, barred slices (offer, task), the status command and its codes (done: too), health, the notices listing, and
+client_records (usage and totals too). The keys here are throwaway keys made for this test only. Prints PASS/FAIL per step and RESULT;
 exit 0 or 1."""
 import argparse, asyncio, contextlib, io, json, os, shutil, stat, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -362,6 +362,73 @@ def test_records(d):
          "client_records.py prints ONE line of JSON and finds the state directory in QNX_STATE_DIR")
 
 
+def test_done(d):
+    """(1.6.0) the done stats: the done: status code, the master's done_ask notice, records usage and totals."""
+    dd = os.path.join(d, "done")
+    os.makedirs(dd, mode=0o700)
+    mkey, seq = q.Key(q.new_seed()[0]), q.SeqStore()
+    cl = make_client(dd, mkey.pub)
+    sd = cl.dir
+    loop = asyncio.new_event_loop()
+    run = loop.run_until_complete
+    good = ("done:mm2:ehigh:k53:s900", "done:mclaude-opus-5.5:emax:k1:s1", "done:m" + "a" * 40 + ":e" + "b" * 8 + ":k1:s1")
+    bad = ("done:mm2:ehigh:k0:s900", "done:mm2:ehigh:k53", "done:mx:y:ehigh:k1:s1", "done:m:ehigh:k1:s1",
+           "done:mm2:ehigh:k1:s-5", "done:mm2:e high:k1:s1", "done:m" + "a" * 40 + ":e" + "b" * 12 + ":k1:s1",
+           "done:mm2:ehigh:k1:s1:x", "done")
+    step(all(c.check_status_code(x) == x and q.check_status({"task_id": TID, "state": x}) and cr.parse_done(x)
+             for x in good) and all(refused(lambda x=x: c.check_status_code(x), "bad_status_code") and
+                                    cr.parse_done(x) is None for x in bad),
+         "done:mMODEL:eEFFORT:kKTOKENS:sSECONDS is an agreed status code (and passes the broker's check); a zero, a missing "
+         "part, a ':' in a name, a space or over 64 characters is refused")
+    cl.nc = FakeNC()
+    ans = run(cl.handle_request({"kind": "status", "task_id": TID, "code": good[0]}))
+    subj, env = cl.nc.sent[-1]
+    step(ans["ok"] and subj.endswith(".up.status") and env["data"] == {"task_id": TID, "state": good[0]},
+         "./app.sh status TASK done:... is signed and sent by the running client as {task_id, state: CODE}")
+    step(refused(lambda: run(cl.handle_request({"kind": "status", "task_id": TID, "code": bad[0]})), "bad_status_code"),
+         "the running client refuses a malformed done code (nothing is sent)")
+    # the master's done_ask: the ask number 1..5 is required; accepted and recorded
+    out = cl.take_notice(notice(mkey, seq, cl.cid, "done_ask", TID, code="2"))
+    got = lines(os.path.join(sd, "notices", TID + ".jsonl"))
+    step(out == {"ok": True} and [(e["data"]["type"], e["data"]["code"]) for e in got] == [("done_ask", "2")] and
+         all(refused(lambda k=k: cl.take_notice(notice(mkey, seq, cl.cid, "done_ask", TID, **k)), "bad_notice")
+             for k in ({}, {"code": "6"}, {"code": "0"}, {"code": "x"})) and
+         refused(lambda: cl.take_notice(notice(mkey, seq, cl.cid, "done_ask", "")), "bad_notice"),
+         "done_ask (code = the ask number 1..5) is taken and recorded in notices/<task>.jsonl; with no number, another "
+         "number or no task id it is refused")
+    # records usage: one subagent run; names that can ride in the done code only
+    S = "s-done0001"
+    runs = (("1", "coder", "small-1", "high", 1, 3, 30500, 1200), ("1", "client-validator", "small-1", "low", 1, 1, 9000, 300),
+            ("2", "coder", "big-2", "low", 2, 1, 20000, 900), ("2", "coder", "small-1", "max", 1, 4, 1, 1))
+    rcs = [records(sd, "usage", "--slice", S + "-r" + r, "--round", r, "--role", ro, "--model", m, "--effort", e,
+                   "--mn", str(mn), "--en", str(en), "--tokens", str(t), "--seconds", str(sec))[0]
+           for r, ro, m, e, mn, en, t, sec in runs]
+    bads = [records(sd, "usage", "--slice", S, "--round", "1", "--role", "coder", *x)[1].get("code") for x in (
+        ("--model", "m:2", "--effort", "e", "--mn", "1", "--en", "1", "--tokens", "1", "--seconds", "1"),
+        ("--model", "m2", "--effort", "e", "--mn", "1", "--en", "1", "--tokens", "-1", "--seconds", "1"),
+        ("--model", "m2", "--effort", "e", "--mn", "0", "--en", "1", "--tokens", "1", "--seconds", "1"),
+        ("--model", "m2", "--effort", "e", "--mn", "1", "--en", "1", "--tokens", "1"))]
+    out_p = os.path.join(dd, "done.json")
+    rc, tot = records(sd, "totals", "--slice", S, "--out", out_p)
+    dj = q.read_json(out_p) or {}
+    step(rcs == [0, 0, 0, 0] and bads == ["bad_model", "bad_tokens", "bad_mn", "missing_seconds"] and rc == 0 and
+         tot["model"] == "big-2" and tot["effort"] == "low" and tot["tokens"] == 59501 and tot["ktokens"] == 60 and
+         tot["seconds"] == 2401 and tot["runs"] == 4 and tot["rounds"] == 2 and tot["code"] == "done:mbig-2:elow:k60:s2401",
+         "records totals over two rounds: tokens and seconds summed over every run (coder, validator, retries), k rounded "
+         "up; the highest model and effort by the ladder (model 2 at effort 1 beats model 1 at effort 4)")
+    step(dj == {"model": "big-2", "effort": "low", "ktokens": 60, "seconds": 2401} and cr.done_of(dj) == tot["code"] and
+         stat.S_IMODE(os.stat(out_p).st_mode) == 0o600 and records(sd, "totals", "--slice", "s-none0000")[1]["code"] == "no_usage",
+         "totals --out writes done.json {model, effort, ktokens, seconds} whole (mode 600); a slice with no run: no_usage")
+    long_m = "m" * 40
+    records(sd, "usage", "--slice", "s-long0001", "--round", "1", "--role", "coder", "--model", long_m, "--effort", "e" * 30,
+            "--mn", "1", "--en", "1", "--tokens", "5", "--seconds", "5")
+    step(records(sd, "totals", "--slice", "s-long0001")[1].get("code") == "code_too_long" and
+         refused(lambda: cr.done_of({"model": "m", "effort": "e", "ktokens": 0, "seconds": 1}), "bad_done") and
+         refused(lambda: cr.done_of({"model": "m", "effort": "e", "ktokens": 1, "seconds": 1, "x": 1}), "bad_done"),
+         "a done code over 64 characters is refused (code_too_long); done.json with a zero or another field is refused")
+    loop.close()
+
+
 def test_app(d):
     """./app.sh with a throwaway config: status alone is the service status; status TASK CODE, health, notices, records."""
     root = os.path.dirname(HERE)
@@ -397,6 +464,7 @@ def main():
         cl = test_notices(d)
         test_health(d, cl)
         test_records(d)
+        test_done(d)
         test_app(d)
     except Exception as e:
         import traceback

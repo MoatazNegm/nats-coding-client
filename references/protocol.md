@@ -46,7 +46,7 @@ This file is the same in the three role skills. Plan: `qnlean-contributors-nats-
 | `qnx.m.task.put` | master -> dispatcher (request) | envelope kind `task`, data `Task` |
 | `qnx.m.task.withdraw` | master -> dispatcher (request) | envelope kind `withdraw`, data `{task_id}` |
 | `qnx.m.pause` | master -> dispatcher (request) | envelope kind `pause`, data `{paused: bool}` |
-| `qnx.m.notice` | master -> dispatcher (request) | envelope kind `notice`, data `{to: cid, type: session|receipt|withdraw, task_id, ...}` (coder 1.6 adds the types alive, received, go, reject, answered, drop, warn_loop: `{to, type, task_id[, code]}`, `alive` with task_id ""); forwarded unchanged |
+| `qnx.m.notice` | master -> dispatcher (request) | envelope kind `notice`, data `{to: cid, type: session|receipt|withdraw, task_id, ...}` (coder 1.6 adds the types alive, received, go, reject, answered, drop, warn_loop, done_ask: `{to, type, task_id[, code]}`, `alive` with task_id "", `done_ask` with the code 1..5); forwarded unchanged |
 | `qnx.m.ack` | master -> dispatcher | envelope kind `ack`, data `{upto: n, epoch: e, resend: bool}`: `n` events of broker set-up `e` are taken. Answer (when asked as a request): `{ok, open, epoch, low, next}` |
 | `qnx.b.evt.<type>` | dispatcher -> master | event record (section 6) |
 | `qnx.c.<cid>.up.announce` | client -> dispatcher (request) | envelope kind `announce`, data `Announce` |
@@ -104,6 +104,12 @@ broker passes on against the key in its OWN list.
   result_hash}`: every string is a code (`^[A-Za-z0-9_.:-]{1,64}$`); `result_hash` = sha256 over outcome,
   steps and findings. The result of a task with code may also hold `repo {url, ref, head}`: the NAME of the
   client's OWN temp git repo with its work, the branch and its commit (never the work itself).
+- (coder 1.6.0) Done stats: a client's status `done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>` for the task it hands
+  over (sent right before its result; `MODEL`, `EFFORT` `[A-Za-z0-9_.-]{1,40}`; `k` thousands of tokens and `s`
+  seconds, whole numbers from 1; at most 64 characters like every code): the totals of every subagent run of every
+  round of the slice on that client, with the highest model and effort used. The master keeps them (`done_stats`);
+  with none, or one not of this form, it sends the notice `done_ask` (`code` = the ask number 1..5) at most 5 times,
+  10 minutes apart, then records defaults (10k tokens, 180 s, `unknown`, flagged `defaulted`).
 - Capability vocabulary (fixed by the master skill): `k1`, `ui`, `api`, `lang.ar`, `lang.en`, `repo` (the client
   can take a task with a temp git repo; it needs `git`).
 

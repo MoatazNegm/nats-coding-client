@@ -5,7 +5,7 @@ description: >
   (one slice) that the gate runner hands over after the master's go-ahead (handoff.json), start the coder and
   client validator subagents, climb the escalation ladder on retries, report progress to the master, and
   hand the finished change to the client program, which scans it and opens the pull request. Use this skill when
-  this node has a coder task, a notice from the master (go, reject, answered, drop, warn_loop), a question about
+  this node has a coder task, a notice from the master (go, reject, answered, drop, warn_loop, done_ask), a question about
   its task, or when asked how its coding work stands. Do NOT use it to install, start or repair the client
   program itself (that is the nats-role-client skill in docs/SKILL.md), on the master node (that is the
   master-supervisor skill of nats-coding-master), or to code or review yourself.
@@ -46,6 +46,14 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 - The ladder (§8): number your models 1..n (cheapest first) and each model's efforts 1..n. Attempt 1 = start model,
   start effort; each retry one effort up; past the top effort, the next model at its start effort; up to the top
   model at its highest effort. Many models do well at medium effort: pick the start that suits yours.
+- **Done stats, always** (the master keeps them for its reports): **every** subagent run you end (coder, validator,
+  a retry, a reused coder's fix pass) is recorded when it ends, with the tokens of its whole context and its working
+  seconds (start to its report), as its card's `DONE` line gives them:
+  `./app.sh records usage --slice S --round N --role ROLE --model M --effort E --mn N --en N --tokens N --seconds N`
+  (`--mn`/`--en` = the model's and effort's ladder numbers; model and effort names `[A-Za-z0-9_.-]`, no `:`). A run
+  whose numbers you do not have: count the tokens of its context and the seconds from its start to its end yourself;
+  never leave a run out. You never add anything up: `./app.sh records totals --slice S` does (every run of every
+  round of the slice on this node; the highest model and effort by `--mn`, then `--en`).
 
 ## 2. Main loop (every 10 minutes)
 
@@ -84,8 +92,12 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 1. Read `TASK.md` at the top of `REPO`. Unclear? Ask (section 6).
 2. `./app.sh records attempt --slice S --round N --model M --effort E --step K`, then start the **coder** (card
    `coder.md`) in `REPO` at that model and effort.
-3. Coder done: `./app.sh records event --kind validator_start --slice S --note "mN eN"`, then start the **client
-   validator** (card `client-validator.md`), a different agent with a fresh context.
+3. Coder done (its `DONE` line): `./app.sh records usage --slice S --round N --role coder --model M --effort E --mn N
+   --en N --tokens <tokens> --seconds <seconds>` (section 1), then
+   `./app.sh records event --kind validator_start --slice S --note "mN eN"`, then start the **client
+   validator** (card `client-validator.md`), a different agent with a fresh context. Its hand-back line: the same
+   `records usage` with `--role client-validator` and its own model, effort, tokens and seconds. A subagent you end
+   early (stalled, rejected, dropped): record its run too, with what you counted.
 4. The validator's verdict:
    - **A critical bug or more than 3 non-critical**: reject.
      `./app.sh records failure --slice S --step K --model M --effort E --cause CODE`; end that coder; record the next
@@ -97,9 +109,12 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 5. Before the pull request: `git -C REPO status --porcelain` may name only files that `TASK.md` lets the
    coder change (no stub, no contract file, nothing outside the slice). The secret scan is run by the client program
    before it publishes anything.
-6. **Answer the gate: the finished change.** `./app.sh records done --slice S --outcome pr_sent`, then write
+6. **Answer the gate: the finished change.** Every run of this round recorded (`records usage`, section 1)?
+   `./app.sh records totals --slice S --out <task_dir>/done.json` (writes `{"model", "effort", "ktokens", "seconds"}`
+   whole; refused `no_usage`: record the runs first). Then `./app.sh records done --slice S --outcome pr_sent`, then write
    `<task_dir>/result.json` = `{"outcome": "pass", "steps": [], "findings": []}`, whole: write `result.json.tmp`, then
-   rename it. The gate ends with exit 0; the client program scans the change, opens the pull request on the master's
+   rename it. The gate sends the done stats as the status `done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>` right
+   before the pass (you do not send it yourself here). The gate ends with exit 0; the client program scans the change, opens the pull request on the master's
    temp repo and sends the signed result. Only `pass` hands over a change; any other content ends the task as
    `runner_failed` with nothing published.
 7. **Answer the gate: giving up.** Exhausted (step 2 or 4) or still unclear after 5 questions (section 6): write
@@ -119,6 +134,7 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 | `drop` | The client has stopped the gate. Stop. End every subagent. `./app.sh records bar --slice S`. Never take that slice again (the program already refuses it). Write no answer file. |
 | `withdraw` | The client has stopped the gate. Not your task (any more): end every subagent; `./app.sh records event --kind withdrawn --slice S`. Write no answer file. |
 | `progress_ask` | Send each running subagent's `p:` status again at once. |
+| `done_ask` (code N = 1..5) | The master has no valid done stats for T. `./app.sh records event --kind done_ask --slice S --code N`, then `./app.sh records totals --slice S` and send its `code` again: `./app.sh status T <code>` (exit 3: send again). `no_usage`: record the runs you know first (section 1). After 5 unanswered asks the master records defaults (10k tokens, 3 minutes). |
 
 **Appeal** (§5.2): dropped for missed reports or looping by a cause out of your hands (`power`, `network`,
 `host_down`, ...): once, `./app.sh status T appeal:REASON` and `./app.sh records event --kind appeal --slice S --code REASON`.

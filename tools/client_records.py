@@ -14,6 +14,17 @@ prints ONE line of JSON ({"ok": false, "code": ...} and exit code 2 when it is r
                                          <state dir>/barred.json, which the running client reads before it answers
                                          an offer or takes a task
   done --slice ID --outcome CODE         the work on the slice ended (for example pr_sent)
+  usage --slice ID --round N --role ROLE --model M --effort E --mn N --en N --tokens N --seconds N
+                                         (1.6.0, done stats) one subagent run ENDED (coder, validator, a retry, a
+                                         reused coder's fix pass): its model and effort (names, [A-Za-z0-9_.-]), their
+                                         ladder numbers (--mn model 1..n, --en effort 1..n, as in the p: status), the
+                                         tokens of its whole context and its working seconds (start to its report)
+  totals --slice ID [--out FILE]         (1.6.0) the done stats of the slice over every run of every round of it on
+                                         THIS client: tokens and seconds summed, the highest model and effort (by
+                                         --mn, then --en: the ladder order), and the status code
+                                         done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS> (k = thousands of tokens,
+                                         rounded up, >= 1; s >= 1; at most 64 characters). --out writes
+                                         {"model", "effort", "ktokens", "seconds"} whole (the task's done.json)
   event --kind KIND --slice ID [--code C] [--note TEXT]   any other supervisor step (note: at most 200 characters,
                                          one line, local only)
   query --sql "SELECT ..."               read-only (the file is opened mode=ro); one SELECT or WITH statement only
@@ -31,6 +42,13 @@ NOTE_MAX = 200                 # a local note (plan: short; never travels)
 QUERY_ROWS = 500               # a query answers at most this many rows (the supervisor's context is small)
 ROUND_RE = re.compile(r"-r([0-9]+)$")
 SEEN = ("new", "failed", "exhausted", "barred", "working")
+# (1.6.0) the done stats of a slice, sent as one status code when the work is handed over (and again on the master's
+# done_ask): done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>. MODEL and EFFORT are names without ':' (TOKEN_RE); k is
+# the total context in thousands of tokens and s the total working seconds, whole numbers from 1. client.py takes the
+# same form as one of the agreed status codes (STATUS_CODE_RE); the whole code is a short code (CODE_RE, <= 64).
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+DONE_RE = re.compile(r"^done:m([A-Za-z0-9_.-]{1,40}):e([A-Za-z0-9_.-]{1,40}):k([1-9][0-9]{0,8}):s([1-9][0-9]{0,8})$")
+DONE_FIELDS = ("model", "effort", "ktokens", "seconds")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS slices (slice TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, status TEXT NOT NULL,
@@ -42,6 +60,10 @@ CREATE TABLE IF NOT EXISTS failures (id INTEGER PRIMARY KEY, at INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS bars (slice TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
     slice TEXT, code TEXT, note TEXT);
+CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, slice TEXT NOT NULL,
+    round INTEGER NOT NULL, role TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, mn INTEGER NOT NULL,
+    en INTEGER NOT NULL, tokens INTEGER NOT NULL, seconds INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS usage_slice ON usage(slice);
 CREATE INDEX IF NOT EXISTS attempts_slice ON attempts(slice);
 CREATE INDEX IF NOT EXISTS failures_slice ON failures(slice);
 CREATE INDEX IF NOT EXISTS events_slice ON events(slice);
@@ -85,6 +107,51 @@ def bar_add(state_dir, slc, task_id="", code="", t=None):
     return True
 
 
+# ---------- (1.6.0) the done stats ----------
+def done_code(model, effort, ktokens, seconds):
+    """The status code of the done stats, or Refused (bad_done: a field not of its form; code_too_long: over 64)."""
+    if not (isinstance(model, str) and TOKEN_RE.fullmatch(model) and isinstance(effort, str) and TOKEN_RE.fullmatch(effort)
+            and all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v < 10 ** 9 for v in (ktokens, seconds))):
+        raise Refused("bad_done", "model and effort [A-Za-z0-9_.-]{1,40}; ktokens and seconds whole numbers from 1")
+    c = "done:m%s:e%s:k%d:s%d" % (model, effort, ktokens, seconds)
+    if not CODE_RE.fullmatch(c):
+        raise Refused("code_too_long", "the done code is %d characters, at most 64: use a shorter model name" % len(c))
+    return c
+
+
+def parse_done(c):
+    """{"model", "effort", "ktokens", "seconds"} of a done code, or None when it is not of the form (or too long)."""
+    m = DONE_RE.fullmatch(c) if isinstance(c, str) and CODE_RE.fullmatch(c) else None
+    return dict(zip(DONE_FIELDS, (m.group(1), m.group(2), int(m.group(3)), int(m.group(4))))) if m else None
+
+
+def done_of(d):
+    """The done code of a done.json object {"model", "effort", "ktokens", "seconds"} (nothing else), or Refused."""
+    if not isinstance(d, dict) or set(d) != set(DONE_FIELDS):
+        raise Refused("bad_done", "done.json is {\"model\", \"effort\", \"ktokens\", \"seconds\"}")
+    return done_code(d["model"], d["effort"], d["ktokens"], d["seconds"])
+
+
+def totals(db, slc):
+    """The done stats of a slice over all its usage rows on this node (every round, every subagent run)."""
+    n, rounds, tok, sec = db.execute("SELECT COUNT(*), COUNT(DISTINCT round), COALESCE(SUM(tokens), 0), "
+                                     "COALESCE(SUM(seconds), 0) FROM usage WHERE slice=?", (slc,)).fetchone()
+    if not n:
+        raise Refused("no_usage", "no subagent run of this slice is recorded (records usage)")
+    model, effort, mn, en = db.execute("SELECT model, effort, mn, en FROM usage WHERE slice=? "
+                                       "ORDER BY mn DESC, en DESC, id DESC LIMIT 1", (slc,)).fetchone()
+    k, s = max(1, -(-tok // 1000)), max(1, sec)
+    return {"ok": True, "slice": slc, "model": model, "effort": effort, "mn": mn, "en": en, "ktokens": k, "seconds": s,
+            "tokens": tok, "runs": n, "rounds": rounds, "code": done_code(model, effort, k, s)}
+
+
+def write_whole(path, obj):
+    """A file written whole: a .tmp file next to it, then a rename (a reader never sees half of it)."""
+    tmp = path + ".tmp"
+    write_json(tmp, obj)
+    os.replace(tmp, path)
+
+
 # ---------- the database ----------
 def state_dir_of(a):
     d = a.state_dir or os.environ.get("QNX_STATE_DIR", "")
@@ -122,9 +189,16 @@ def slice_arg(v):
     return s
 
 
-def number(v, what, low=1):
-    if v is None or v < low or v > 10 ** 6:
-        raise Refused("bad_" + what, "a whole number from %d" % low)
+def number(v, what, low=1, high=10 ** 6):
+    if v is None or v < low or v > high:
+        raise Refused("bad_" + what, "a whole number from %d to %d" % (low, high))
+    return v
+
+
+def token(v, what):
+    """(1.6.0) A model or effort name that may ride in the done code: [A-Za-z0-9_.-]{1,40} (no ':')."""
+    if not isinstance(v, str) or not TOKEN_RE.fullmatch(v):
+        raise Refused("bad_" + what, "a name [A-Za-z0-9_.-]{1,40} (no ':')")
     return v
 
 
@@ -204,6 +278,12 @@ def run(a):
     try:
         if a.cmd == "seen":
             return seen(db, sd, slc)
+        if a.cmd == "totals":
+            out = totals(db, slc)
+            if a.out:
+                write_whole(os.path.abspath(a.out), {k: out[k] for k in DONE_FIELDS})
+                out["written"] = os.path.abspath(a.out)
+            return out
         db.execute("BEGIN IMMEDIATE")
         if a.cmd == "attempt":
             vals = (slc, number(a.round, "round"), number(a.step, "step"), code(a.model, "model"), code(a.effort, "effort"))
@@ -211,6 +291,14 @@ def run(a):
                        (int(time.time()),) + vals)
             touch(db, slc, "working", last_round=a.round)
             out = {"ok": True, "slice": slc, "status": status_of(db, slc), "step": a.step}
+        elif a.cmd == "usage":
+            vals = (slc, number(a.round, "round"), code(a.role, "role"), token(a.model, "model"), token(a.effort, "effort"),
+                    number(a.mn, "mn"), number(a.en, "en"), number(a.tokens, "tokens", 0, 10 ** 9),
+                    number(a.seconds, "seconds", 0, 10 ** 8))
+            db.execute("INSERT INTO usage(at, slice, round, role, model, effort, mn, en, tokens, seconds) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (int(time.time()),) + vals)
+            touch(db, slc)
+            out = {"ok": True, "slice": slc, "role": a.role, "tokens": a.tokens, "seconds": a.seconds}
         elif a.cmd == "failure":
             vals = (slc, number(a.step, "step"), code(a.model, "model"), code(a.effort, "effort"), code(a.cause, "cause"))
             db.execute("INSERT INTO failures(at, slice, step, model, effort, cause) VALUES (?, ?, ?, ?, ?, ?)",
@@ -255,7 +343,8 @@ def run(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["seen", "attempt", "failure", "exhausted", "bar", "done", "event", "query"])
+    ap.add_argument("cmd", choices=["seen", "attempt", "failure", "exhausted", "bar", "done", "event", "query", "usage",
+                                    "totals"])
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--slice")
     ap.add_argument("--round", type=int)
@@ -268,12 +357,19 @@ def main(argv=None):
     ap.add_argument("--code")
     ap.add_argument("--note")
     ap.add_argument("--sql")
+    ap.add_argument("--role")
+    ap.add_argument("--mn", type=int)
+    ap.add_argument("--en", type=int)
+    ap.add_argument("--tokens", type=int)
+    ap.add_argument("--seconds", type=int)
+    ap.add_argument("--out")
     a = ap.parse_args(argv)
     try:
         if a.cmd != "query" and not a.slice:
             raise Refused("bad_slice", "--slice ID is required")
         need = {"attempt": ("round", "model", "effort", "step"), "failure": ("step", "model", "effort", "cause"),
-                "done": ("outcome",), "event": ("kind",), "query": ("sql",)}.get(a.cmd, ())
+                "done": ("outcome",), "event": ("kind",), "query": ("sql",),
+                "usage": ("round", "role", "model", "effort", "mn", "en", "tokens", "seconds")}.get(a.cmd, ())
         for n in need:
             if getattr(a, n) is None:
                 raise Refused("missing_" + n, "--%s is required" % n)

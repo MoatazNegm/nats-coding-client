@@ -271,6 +271,48 @@ def test_giveup(d):
          "an answer not of the agreed form (result.json not pass, a bad giveup code): runner_failed, nothing published")
 
 
+def test_done_stats(d):
+    """(1.6.0) the gate sends the done stats (status done:...) right before it ends with the pass."""
+    def usage(sd, rnd, role, model, effort, mn, en, tokens, seconds):
+        cr.run(argparse.Namespace(cmd="usage", state_dir=sd, slice="s-7k2q9xw4", round=rnd, role=role, model=model,
+                                  effort=effort, mn=mn, en=en, tokens=tokens, seconds=seconds))
+
+    def supervisor(mode):
+        async def sup(r):
+            await r.wait_for(lambda: "claim" in r.states())
+            r.note("go")
+            await r.wait_for(lambda: os.path.exists(r.f("handoff.json")))
+            if mode != "none":
+                usage(r.sd, 2, "coder", "small-1", "high", 1, 3, 41000, 1500)       # round 2 of this client, earlier
+                usage(r.sd, 3, "coder", "big-2", "medium", 2, 2, 30000, 1200)       # this round: a step up
+                usage(r.sd, 3, "client-validator", "small-1", "low", 1, 1, 8000, 300)
+            if mode == "file":
+                rc, tot = t16.records(r.sd, "totals", "--slice", "s-7k2q9xw4", "--out", r.f("done.json"))
+            elif mode == "none":
+                answer(r.f("done.json"), {"model": "m", "effort": "e", "ktokens": 0, "seconds": 1})   # not of the form
+            answer(r.f("result.json"), {"outcome": "pass", "steps": [], "findings": []})
+        return sup
+
+    want = "done:mbig-2:emedium:k79:s3000"
+    r = Run(d, "done-file", limit=8.0)
+    done = r.go(supervisor("file"))
+    st = r.states()
+    step(done.get("outcome") == "pass" and st[-1] == want and st.count(want) == 1 and ["done_stats", want] in r.events()
+         and (r.cl.st["outbox"].get(r.tid) or {}).get("outcome") == "pass",
+         "pass with done.json (records totals --out): the gate sends the status %s (rounds summed, highest model and "
+         "effort), then the pass is published" % want)
+    r2 = Run(d, "done-records", limit=8.0)
+    done2 = r2.go(supervisor("records"))
+    step(done2.get("outcome") == "pass" and r2.states()[-1] == want,
+         "pass with no done.json: the gate takes the totals from the records itself and sends the same done status")
+    r3 = Run(d, "done-none", limit=8.0)
+    done3 = r3.go(supervisor("none"))
+    step(done3.get("outcome") == "pass" and not any(x.startswith("done:") for x in r3.states()) and
+         ["done_stats", "missing"] in r3.events() and (r3.cl.st["outbox"].get(r3.tid) or {}).get("outcome") == "pass",
+         "a done.json not of the form and no usage in the records: no done status (the master will ask), and the pass "
+         "still goes (no work is held back)")
+
+
 def test_restart_and_unit(d):
     r = Run(d, "restart", limit=8.0)
     q.write_json(r.f("go.json"), {"go_at": q.now() - 60})               # the go came before a restart
@@ -312,7 +354,7 @@ def main():
     os.makedirs(d, mode=0o700)
     try:
         for t in (test_go_handoff_result, test_claim_timeout, test_master_down, test_withdraw, test_giveup,
-                  test_restart_and_unit):
+                  test_done_stats, test_restart_and_unit):
             t(d)
     except Exception as e:
         import traceback

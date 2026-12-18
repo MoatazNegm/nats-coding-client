@@ -75,6 +75,24 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
   (C: `claim_timeout`, `exhausted`, `drop:ambiguous`, `barred`); the task is then done as `refused`, nothing is sent
   or published. The runner gets `QNX_TASK_TIMEOUT` and, when set, `QNX_SUPERVISOR_CMD`. Its log: `tasks/<id>/runner.log`.
 - **Supervisor skill**: the AI agent behind this node follows `skills/client-supervisor/SKILL.md` (its subagents' rules cards in `references/cards/`; documents only, the release hash is unchanged).
+- **Done stats** (the master keeps them for insight and reports): with every finished change the client tells the
+  master the model, effort, total context and total coding time of the slice, as ONE status code
+  `done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>` (model and effort names `[A-Za-z0-9_.-]`, no `:`; `k` = total
+  context in thousands of tokens, rounded up, `s` = total working seconds, both whole numbers from 1; at most 64
+  characters). The totals cover every subagent run (coder, validator, retries, a reused coder's fix pass) of every
+  round of the slice on THIS client; model and effort are the highest used, by the ladder (model number, then effort
+  number). The supervisor records each run when it ends, `./app.sh records usage --slice S --round N --role ROLE
+  --model M --effort E --mn N --en N --tokens N --seconds N`, and never adds anything up itself:
+  `./app.sh records totals --slice S [--out FILE]` gives the totals and the code (`--out` writes
+  `{"model", "effort", "ktokens", "seconds"}` whole). Before `result.json` the supervisor writes
+  `<task_dir>/done.json` with `records totals --slice S --out <task_dir>/done.json`; the gate checks it (else it takes
+  the totals from the records itself) and sends the `done:` status right before it ends with the pass. No stats at all:
+  the pass still goes, and the master asks. **`done_ask`** (a new notice, `code` = the ask number 1..5): the master has
+  no valid done stats for a task; it is recorded (`./app.sh notices T`) and the supervisor sends the status again by
+  hand: the `code` of `./app.sh records totals --slice S`, then `./app.sh status T CODE`. The master asks 5 times, 10 minutes
+  apart, then records the defaults (10k tokens, 3 minutes, model and effort `unknown`). The release hash changed again
+  (`tools/client.py`, `tools/client_records.py`, `tools/supervisor_runner.py`, the self-tests): use the hash
+  `python3 tools/client.py release-hash` prints for this release.
 
 ## Quick start A: container (the lab does exactly this, see `../README.md`)
 
@@ -124,7 +142,7 @@ then `./app.sh keylist send`. For a lab client the master makes a throwaway key 
 | `status TASK_ID CODE` | (1.6.0, the client supervisor) one signed status code of the agreed forms; exit 0 = acknowledged by the broker, 2 = refused (`bad_status_code`, or by the broker), 3 = not sent (the client does not run, or the broker did not answer: send it again) |
 | `notices [TASK_ID] [--last N]` | (1.6.0) the master's notices this client accepted, decoded data only, one JSON line each (a session's passwords are not printed) |
 | `health` | (1.6.0) one JSON line: `client_running`, `connected`, `registered`, `last_alive_ago_s`, `master_down`, `broker_down` (null when the client does not run) |
-| `records seen\|attempt\|failure\|exhausted\|bar\|done\|event\|query ...` | (1.6.0) the client supervisor's records keyed by slice ID: one JSON line each (`tools/client_records.py --help`) |
+| `records seen\|attempt\|failure\|exhausted\|bar\|done\|event\|query\|usage\|totals ...` | (1.6.0) the client supervisor's records keyed by slice ID: one JSON line each (`tools/client_records.py --help`); `usage` one subagent run's tokens and seconds, `totals` the slice's done stats and its `done:` code |
 
 ### A fixer behind the client (apps 1.2.0)
 
@@ -146,7 +164,7 @@ master compares only outcome, steps and findings between two results of one task
 
 `state.json` (queue, task at work, done, results not yet acknowledged), `status.json` (connected, registered,
 announces; 1.6: `started`, `down_since`), `seq.json` (sequence numbers never go back), `tasks/<id>/` (task.json,
-files/, result.json; 1.6: `sent-result.json`, `received.json`, `go.json`), `receipts/`, (1.6) `notices/`,
+files/, result.json; 1.6: `sent-result.json`, `received.json`, `go.json`, `done.json`), `receipts/`, (1.6) `notices/`,
 `master_seen.json`, `barred.json`, `records.sqlite`, `client.log` (connect, announce answer, task taken / started /
 done, reconnect), `app.log`.
 A task cut off by a restart runs again first; a finished task is never run twice.

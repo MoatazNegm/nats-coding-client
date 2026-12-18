@@ -24,4 +24,8 @@ You change one slice of code so it meets its task. You see only the slice, never
 7. Report done, then **stay open**: if the validator finds 3 or fewer non-critical bugs, you fix them.
 
 ## Report (one line)
-`DONE coder files=<n> tests=pass|fail notes=<path>` or `QUESTION coder file=<path of the question>`
+`DONE coder files=<n> tests=pass|fail tokens=<n> seconds=<n> notes=<path>` or
+`QUESTION coder file=<path of the question>`. `tokens` = the tokens of your context (as your tool counts them): the
+whole context at your first `DONE`, only what it grew since your last `DONE` after a fix request (so nothing is
+counted twice); `seconds` = your working time from your start (or from the fix request) to this report. Always give
+both: your supervisor records them for the master's done stats.

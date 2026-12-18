@@ -18,6 +18,9 @@ AI agent of this node) only then. Called by the client as CMD <task_dir>, for on
    never required) and waits for the supervisor's answer in the task directory:
    - result.json {"outcome": "pass", "steps": [...], "findings": [...]} (the form every runner writes; only `pass`:
      the hand-over of a finished change): exit 0, and the client scans the change and opens the pull request.
+     (1.6.0) Right before that the gate sends the done stats as the status done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>,
+     from done.json {"model", "effort", "ktokens", "seconds"} next to result.json (written first, by
+     `records totals --slice S --out <task_dir>/done.json`), else from the records (`records totals`).
    - giveup.json {"code": "exhausted" | "drop:ambiguous"}: the status of that code is sent and the task ends with no
      result, as a refused one.
    Write either one whole (write a .tmp file, then rename it). No answer by the hard limit: the client stops this
@@ -36,7 +39,7 @@ import client_records as cr                                                   # 
 import client                                                                 # noqa: E402  (health, ask_running)
 
 GIVEUP = ("exhausted", "drop:ambiguous")      # the supervisor's own end of a task (plan sections 7, 6.2)
-STALE = ("handoff.json", "result.json", "giveup.json", "refused.json")   # of an earlier run of this task (a restart)
+STALE = ("handoff.json", "result.json", "giveup.json", "refused.json", "done.json")   # of an earlier run (a restart)
 HARD_LIMIT = 21600                            # plan 14.1: 6 hours, when the client does not say (QNX_TASK_TIMEOUT)
 
 
@@ -71,7 +74,7 @@ class Gate:
     def rec(self, cmd, **kw):
         """One record of the supervisor's records (client_records), in this process; a refusal is logged, never fatal."""
         a = argparse.Namespace(**dict(dict.fromkeys(("round", "step", "model", "effort", "cause", "outcome", "kind",
-                                                     "code", "note", "sql")), cmd=cmd, state_dir=self.sd,
+                                                     "code", "note", "sql", "out")), cmd=cmd, state_dir=self.sd,
                                       slice=self.slice, **kw))
         try:
             return cr.run(a)
@@ -225,8 +228,32 @@ class Gate:
         if isinstance(r, dict) and r.get("outcome") == "pass" and set(r) <= {"outcome", "steps", "findings"} and \
                 isinstance(r.get("steps", []), list) and isinstance(r.get("findings", []), list):
             self.log("result.json from the supervisor: pass; the client scans the change and opens the pull request")
+            self.send_done()
             return 0
         return None
+
+    def send_done(self):
+        """(1.6.0) The done stats go to the master as the status done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>, right
+        before the gate ends with the pass: from done.json (the supervisor writes it with `records totals --out`),
+        else from the records themselves (`records totals`). With neither the pass still goes (no work is held back);
+        the master then asks with done_ask and the supervisor sends the status by hand."""
+        code, d, bad = None, *self.load("done.json")
+        if d is not None or bad:
+            try:
+                code = cr.done_of(d)
+            except Refused as r:
+                self.log("done.json is not of the agreed form:", r.code, "(the totals of the records are used)")
+        if code is None:
+            t = self.rec("totals")
+            code = t.get("code") if t.get("ok") else None
+        if code is None:
+            self.rec("event", kind="done_stats", code="missing")
+            self.log("no done stats (no done.json, no records usage): the master will ask for them (done_ask)")
+            return None
+        self.rec("event", kind="done_stats", code=code)                    # write before acting (14.2)
+        rc = self.status(code, tries=3)
+        self.log("done stats", code, "sent" if rc == 0 else "NOT acknowledged (rc %d): the master will ask for them" % rc)
+        return rc
 
     def give_up(self):
         g, _bad = self.load("giveup.json")

@@ -29,7 +29,8 @@ progress      (a fixer) one short line about the work on a task: progress TASK_I
               sent at once, and given as the answer when the master asks (ask-progress)
 status        (coder 1.6, the client supervisor) status TASK_ID CODE: one signed status with a code of the agreed
               forms (claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, claim_timeout,
-              p:ROLE:mN:eN:STEP:aN), sent by the running client; exit 0 acknowledged, 2 refused, 3 not sent
+              p:ROLE:mN:eN:STEP:aN, done:mMODEL:eEFFORT:kKTOKENS:sSECONDS), sent by the running client; exit 0
+              acknowledged, 2 refused, 3 not sent
 notices       (coder 1.6) notices [TASK_ID] [--last N]: the master's notices this client accepted, decoded, one JSON
               line each (notices/<task>.jsonl, notices/_master.jsonl for alive)
 health        (coder 1.6) one JSON line: client_running, connected, registered, last_alive_ago_s, master_down (no
@@ -74,7 +75,8 @@ CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4):
 # (coder 1.6) the master's notices of plan sections 5, 12 and 13. Each one carries only {to, type, task_id} and, for
 # some, one short code (code); `alive` names no task (task_id ""). They are recorded (notices/<task>.jsonl) for the
 # client supervisor, who acts on them: go, reject, answered, warn_loop are only recorded here.
-NOTICE_NEW = ("alive", "received", "go", "reject", "answered", "drop", "warn_loop")
+NOTICE_NEW = ("alive", "received", "go", "reject", "answered", "drop", "warn_loop", "done_ask")
+DONE_ASK_RE = re.compile(r"^[1-5]$")        # (1.6.0) done_ask: the master's ask number for the done stats, 1..5
 NOTICE_FIELDS = {"to", "type", "task_id", "code"}
 MASTER_FILE = "_master"                      # notices/_master.jsonl: notices that name no task (alive)
 RESEND_AFTER = 600                           # a result sent this long ago with no `received` goes again on `alive`
@@ -82,8 +84,11 @@ MASTER_DOWN_S = 65 * 60                      # no `alive` this long: the master 
 BROKER_DOWN_S = 5 * 60                       # not connected or not registered this long: the broker is unreachable
 # (coder 1.6) the status codes a client supervisor sends (./app.sh status TASK CODE): the agreed vocabulary only, so
 # nothing but a short code of a known form travels. started / progress / files_received are this program's own.
+# (1.6.0) done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>: the done stats of the task (client_records.DONE_RE), at most
+# 64 characters like every code (CODE_RE)
 STATUS_CODE_RE = re.compile(r"^(claim|ack:reject|drop:ambiguous|exhausted|claim_timeout|ask:[1-9][0-9]{0,2}"
                             r"|appeal:[a-z][a-z0-9_]{0,31}"
+                            r"|done:m[A-Za-z0-9_.-]{1,40}:e[A-Za-z0-9_.-]{1,40}:k[1-9][0-9]{0,8}:s[1-9][0-9]{0,8}"
                             r"|p:[a-z][a-z0-9_-]{0,23}:m[0-9]{1,2}:e[0-9]{1,2}:[a-z][a-z0-9_-]{0,23}:a[0-9]{1,3})$")
 SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
 ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a directory of spool/ (as ID_RE: no dot)
@@ -182,7 +187,7 @@ def check_status_code(c):
     """(coder 1.6) A status code of the client supervisor: CODE_RE and one of the agreed forms (STATUS_CODE_RE)."""
     if not isinstance(c, str) or not CODE_RE.fullmatch(c) or not STATUS_CODE_RE.fullmatch(c):
         raise Refused("bad_status_code", "one of claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, "
-                                         "claim_timeout, p:ROLE:mN:eN:STEP:aN")
+                                         "claim_timeout, p:ROLE:mN:eN:STEP:aN, done:mMODEL:eEFFORT:kN:sN (64 at most)")
     return c
 
 
@@ -209,6 +214,8 @@ def check_new_notice(d):
         raise Refused("bad_notice")
     if "code" in d and (not isinstance(d["code"], str) or not CODE_RE.fullmatch(d["code"])):
         raise Refused("bad_notice")
+    if d["type"] == "done_ask" and not (isinstance(d.get("code"), str) and DONE_ASK_RE.fullmatch(d["code"])):
+        raise Refused("bad_notice")                  # (1.6.0) the ask number 1..5 is required
     return d
 
 
@@ -606,6 +613,9 @@ class Client:
             if bar_add(self.dir, slc, tid, d.get("code", "")):
                 self.log("slice", slc, "barred: the master told this client to drop", tid, d.get("code", ""))
             self.cancel_task(tid)
+        elif typ == "done_ask":                                             # (1.6.0) the master has no done stats:
+            self.log("notice done_ask", d["code"], "for", tid, "(the supervisor sends the done: status again; recorded: "
+                     "./app.sh notices %s)" % tid)                          # the client supervisor answers it
         elif typ in ("reject", "answered", "warn_loop"):                    # (coder 1.6) for the client supervisor
             self.log("notice", typ, "for", tid, d.get("code", ""), "(recorded: ./app.sh notices %s)" % tid)
         else:
@@ -886,7 +896,7 @@ class Client:
 
     async def send_status(self, tid, code):
         """(coder 1.6) One signed status {task_id, state: CODE} of the client supervisor (claim, ack:reject, ask:N,
-        drop:ambiguous, exhausted, appeal:REASON, claim_timeout, p:ROLE:mM:eE:STEP:aN). Sent once, now: the answer
+        drop:ambiguous, exhausted, appeal:REASON, claim_timeout, p:ROLE:mM:eE:STEP:aN, done:mM:eE:kN:sN). Sent once, now: the answer
         says whether the broker took it (rc 3: not sent, the supervisor sends it again)."""
         exp = result_expiry((self.task_data(tid) or {}).get("expires_at", 0))
         try:
