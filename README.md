@@ -54,6 +54,7 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
   and `tools/client_selftest16.py` are new, so the release hash is new: a key file that names the 1.5.0 hash
   (`client_release_sha256`) is refused (`release_mismatch`) until the user puts the 1.6.0 hash into it
   (`./install.sh` prints it, or `python3 tools/client.py release-hash`).
+- **Supervisor skill**: the AI agent behind this node follows `skills/client-supervisor/SKILL.md` (its subagents' rules cards in `references/cards/`; documents only, the release hash is unchanged).
 
 ## Quick start A: container (the lab does exactly this, see `../README.md`)
 
