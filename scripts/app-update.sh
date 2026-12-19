@@ -10,6 +10,7 @@
 # releases it accepts from it.
 #
 # Lines on stdout (the last one is the result):
+#   FETCHED CLONE BRANCH / FETCH_FAILED CLONE WHY   (1.6.10) one line for each CLONE
 #   (the skill update's own line: UP_TO_DATE / UPDATED ... / SKIPPED ...)
 #   APP_UP_TO_DATE COMMIT
 #   APP_UPDATED OLD..NEW         the app changed: restart the app (the container) when no work is in hand
@@ -22,7 +23,10 @@ set -u
 umask 077
 NAME="${1:-}"; STATE="${2:-}"
 shift 2 2>/dev/null || true
-ALSO=("$@")
+ALSO=()
+for c in "$@"; do                      # (1.6.10) a relative path names a folder of the caller's, not of this clone
+  case "$c" in /*) ALSO+=("$c") ;; *) ALSO+=("$PWD/$c") ;; esac
+done
 skip() { echo "APP_SKIPPED $*"; exit 3; }
 cd "$(dirname "$0")/.." || exit 3
 # (1.6.8) safe.directory: a clone owned by another user (the host's clone mounted into a container) is still read
@@ -32,11 +36,12 @@ HOSTSTEP="run scripts/app-update.sh on the host clone, then restart the containe
 G rev-parse --git-dir >/dev/null 2>&1 || skip git_refused "git does not read this clone here: $HOSTSTEP"
 [ -w .git ] || skip read_only "the clone is mounted read-only here: $HOSTSTEP"
 for c in "${ALSO[@]}"; do               # another clone (the client repo on a master machine): fetched only
-  [ -d "$c" ] || continue
+  [ -d "$c" ] || { echo "FETCH_FAILED $c no_such_folder"; continue; }
   b="$(GIT_TERMINAL_PROMPT=0 git -C "$c" -c safe.directory="$(cd "$c" && pwd)" symbolic-ref --short -q HEAD)"
-  [[ "$b" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] && GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= git -C "$c" -c core.hooksPath=/dev/null \
+  if [[ "$b" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] && GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= git -C "$c" -c core.hooksPath=/dev/null \
     -c safe.directory="$(cd "$c" && pwd)" \
-    fetch -q origin "+refs/heads/$b:refs/remotes/origin/$b" 2>/dev/null && echo "FETCHED $c $b"
+    fetch -q origin "+refs/heads/$b:refs/remotes/origin/$b" 2>/dev/null; then echo "FETCHED $c $b"
+  else echo "FETCH_FAILED $c ${b:-no_branch}"; fi
 done
 scripts/skill-update.sh "$NAME" "$STATE"            # the skill first: its diff is what the supervisor reads
 BR="${QNX_SKILL_BRANCH:-$(G symbolic-ref --short -q HEAD)}"
