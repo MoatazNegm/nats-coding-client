@@ -13,7 +13,7 @@
 #   (the skill update's own line: UP_TO_DATE / UPDATED ... / SKIPPED ...)
 #   APP_UP_TO_DATE COMMIT
 #   APP_UPDATED OLD..NEW         the app changed: restart the app (the container) when no work is in hand
-#   APP_SKIPPED CODE [DETAIL]    CODE: not_a_checkout, no_branch, fetch_failed, not_fast_forward, local_changes,
+#   APP_SKIPPED CODE [DETAIL]    CODE: not_a_checkout, git_refused, read_only (1.6.8: in a container), no_branch, fetch_failed, not_fast_forward, local_changes,
 #                                merge_failed
 # Exit 0 for APP_UP_TO_DATE and APP_UPDATED, 3 for APP_SKIPPED. The fetch takes no credential of ours: the clone is
 # read as it was cloned (git's own settings of this user, never a token on a command line).
@@ -25,12 +25,17 @@ shift 2 2>/dev/null || true
 ALSO=("$@")
 skip() { echo "APP_SKIPPED $*"; exit 3; }
 cd "$(dirname "$0")/.." || exit 3
-G() { GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= git -c core.hooksPath=/dev/null "$@"; }
-G rev-parse --git-dir >/dev/null 2>&1 || skip not_a_checkout
+# (1.6.8) safe.directory: a clone owned by another user (the host's clone mounted into a container) is still read
+G() { GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= git -c core.hooksPath=/dev/null -c safe.directory="$PWD" "$@"; }
+HOSTSTEP="run scripts/app-update.sh on the host clone, then restart the container (README: updates in a container)"
+[ -e .git ] || skip not_a_checkout "this app folder is a copy, not a git clone: $HOSTSTEP"
+G rev-parse --git-dir >/dev/null 2>&1 || skip git_refused "git does not read this clone here: $HOSTSTEP"
+[ -w .git ] || skip read_only "the clone is mounted read-only here: $HOSTSTEP"
 for c in "${ALSO[@]}"; do               # another clone (the client repo on a master machine): fetched only
   [ -d "$c" ] || continue
-  b="$(GIT_TERMINAL_PROMPT=0 git -C "$c" symbolic-ref --short -q HEAD)"
+  b="$(GIT_TERMINAL_PROMPT=0 git -C "$c" -c safe.directory="$(cd "$c" && pwd)" symbolic-ref --short -q HEAD)"
   [[ "$b" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] && GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= git -C "$c" -c core.hooksPath=/dev/null \
+    -c safe.directory="$(cd "$c" && pwd)" \
     fetch -q origin "+refs/heads/$b:refs/remotes/origin/$b" 2>/dev/null && echo "FETCHED $c $b"
 done
 scripts/skill-update.sh "$NAME" "$STATE"            # the skill first: its diff is what the supervisor reads

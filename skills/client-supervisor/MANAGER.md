@@ -53,3 +53,15 @@ rest is for the helper.
 - Write one line to `helpers/manager.log` for every helper you start, end or mark `ended`.
 - If you can't start a subagent either, write one line `<UTC time> cannot_start <ID>` to `helpers/manager.log` and
   tell the person who runs you: the supervisor reads that log as a blocked wait.
+
+## 4. Updates when the app runs in a container (client 1.6.4)
+
+The container runs the HOST clone of the client app, mounted read-only over the app folder. Updates happen on the
+host, by you, never inside the container:
+
+- Once a day, on the host: `<client clone>/scripts/app-update.sh client-supervisor <skill state folder>`.
+- `APP_UPDATED OLD..NEW`: `docker restart <client container>` as soon as no coder or validator helper is running (no `started` without `ended` in the helpers folder). A changed skill (`UPDATED ... diff=FILE`)
+  needs no restart: the next supervisor run reads it.
+- `APP_UP_TO_DATE`: nothing. `APP_SKIPPED CODE`: tell your user the code and its detail, once.
+- Never mount the clone read-write to update from inside, and never edit the clone yourself.
+

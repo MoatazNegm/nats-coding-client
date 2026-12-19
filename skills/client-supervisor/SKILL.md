@@ -45,7 +45,12 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   1.6.2, so it keeps working. `APP_UP_TO_DATE`: nothing. `APP_UPDATED OLD..NEW`: restart the client
   (`./app.sh restart`) as soon as no coder or validator is running (after an `update` notice: at once, the master
   gives you no go-ahead until then), and record `./app.sh records event --kind app_update --code <NEW>`.
-  `APP_SKIPPED CODE`: record `--kind app_update_skipped --code CODE` and name it in your next line. A program older
+  `APP_SKIPPED CODE`: record `--kind app_update_skipped --code CODE` and name it in your next line.
+  **In a container** (1.6.4; you reach the client with `docker exec`): the update runs on the HOST clone, never in
+  the container. With a manager, the manager does it (MANAGER.md section 4). With none, on the host:
+  `<client clone>/scripts/app-update.sh client-supervisor <skill state folder>`, and on `APP_UPDATED`
+  `docker restart <client container>` as soon as no coder or validator is running. Inside the container it answers
+  `APP_SKIPPED read_only` (or `not_a_checkout`): that is no error, only the wrong place. A program older
   than 1.6.2 has no `app-update`: run `./app.sh skill-update --reset`, then `git pull --ff-only` in the program's
   clone, then restart.
 - **The skill update** (part of the app update): `./app.sh skill-update`. It takes ONLY this skill's

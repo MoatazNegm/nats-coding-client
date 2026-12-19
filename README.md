@@ -293,3 +293,14 @@ newer VERSION is skipped.
   It prints codes only.
 - The coder and the validator are always helpers through files now, so they keep working between passes. Rules:
   `skills/client-supervisor/SKILL.md` section 2 and `MANAGER.md` section 1.
+
+## Updates in a container (1.6.4)
+
+- The container runs the HOST clone, mounted read-only over the app folder. Updates run on the host, never inside:
+  `<clone>/scripts/app-update.sh client-supervisor <skill state folder>`, then `docker restart` on `APP_UPDATED`. The
+  manager does this once a day (`skills/client-supervisor/MANAGER.md` section 4); a supervisor with no manager does it
+  on the host itself (SKILL.md section 0).
+- Inside the container the scripts now say why they did nothing: `APP_SKIPPED read_only` (the mounted clone) or
+  `not_a_checkout` (the image's own copy), each with the host step. They also read a clone owned by another user
+  (git's safe.directory).
+
