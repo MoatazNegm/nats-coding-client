@@ -304,3 +304,12 @@ newer VERSION is skipped.
   `not_a_checkout` (the image's own copy), each with the host step. They also read a clone owned by another user
   (git's safe.directory).
 
+## An active standby is followed like the primary (1.6.5)
+
+- A client follows a standby master only with the primary's signed delegation note. When the primary never signed
+  one (it may be down for good), an active standby was refused (`not_delegated`), so no task moved.
+- Now, with no valid note, the client follows the standby key that the broker names in its answer to every announce
+  (broker 1.4.2; kept in `standby-broker.json` in the state folder). The broker takes that key only from the primary
+  master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
+  too. Nothing to set up on the client.
+

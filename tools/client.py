@@ -380,6 +380,9 @@ class Client:
                         self.log("delegation note kept: standby", client_dr.standby_key(self.dir, self.master)[:8] or "revoked")
                 except Refused as r:
                     self.log("delegation note refused", r.code)
+            if isinstance(res, dict) and "standby_public_key" in res:   # (1.6.5) the standby the broker names
+                if client_dr.take_broker(self.dir, res["standby_public_key"]):
+                    self.log("standby named by the broker:", (res["standby_public_key"] or "none")[:8])
         except Exception as e:
             self.info["registered"] = False
             self.log("announce not answered", type(e).__name__)

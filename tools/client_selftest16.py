@@ -128,9 +128,23 @@ def test_notices(d):
          "the same notice twice is refused the second time (recorded once)")
     sb = notice(skey, seq, cid, "alive", signer="standby")
     step(refused(lambda: run(take(sb)), "not_delegated"), "alive signed by a standby with no delegation note is refused")
+    client_dr.take_broker(sd, skey.pub)                                    # (1.6.5) the broker names the standby
+    by_broker = run(take(notice(skey, seq, cid, "alive", signer="standby")))
+    client_dr.take_broker(sd, "")
+    gone = refused(lambda: run(take(notice(skey, seq, cid, "alive", signer="standby"))), "not_delegated")
+    step(by_broker == {"ok": True} and gone and not client_dr.take_broker(sd, "not a key"),
+         "(1.6.5) with no note, the standby that the broker names is followed like the primary; none named: refused")
+    other = q.Key(q.new_seed()[0])
+    client_dr.take_broker(sd, other.pub)
+    revoke = q.seal(mkey, "delegation", {"standby_public_key": "", "serial": 1}, seq, cid="master")
+    client_dr.take(sd, mkey.pub, revoke)
+    step(refused(lambda: run(take(notice(other, seq, cid, "alive", signer="standby"))), "not_delegated"),
+         "(1.6.5) a note of the primary that revokes the standby wins over the broker's word")
+    os.remove(os.path.join(sd, client_dr.FILE))
+    os.remove(os.path.join(sd, client_dr.BROKER_FILE))
     note = q.seal(mkey, "delegation", {"standby_public_key": skey.pub, "serial": 1}, seq, cid="master")
     client_dr.take(sd, mkey.pub, note)
-    step(run(take(notice(skey, seq, cid, "alive", signer="standby"))) == {"ok": True} and len(lines(mf)) == 3,
+    step(run(take(notice(skey, seq, cid, "alive", signer="standby"))) == {"ok": True} and len(lines(mf)) == 4,
          "alive signed by the delegated standby is taken (delegation note of the primary)")
 
     # received / go: marked only for a task this client holds; recorded either way
@@ -449,15 +463,15 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.6.4" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.6.5" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.6.4" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.6.5" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.6.4 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.6.5 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):

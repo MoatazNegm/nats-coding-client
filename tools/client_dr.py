@@ -7,12 +7,17 @@ primary's. The standby's key reaches the client only in a DELEGATION NOTE that t
 in its answer to every announce and sends it down at once when the primary signs a new one
 (qnx.c.<cid>.down.delegation). The client keeps the note with the highest serial (delegation.json in its state
 directory) and then takes a task or a notice that the standby signed (cid "standby") exactly as one of the primary.
-A note with an empty key revokes the standby. With no note, or an expired one, nothing the standby signs is
-taken: the client refuses it not_delegated (the primary is never replaced without the primary's own word)."""
+A note with an empty key revokes the standby.
+(client 1.6.5) With no note (or an expired one), the client follows the standby key that the broker names in its
+answer to every announce (broker 1.4.2): the broker holds a tenant's standby key only from the primary's own signed
+request or from the broker's owner, so an active standby is followed exactly like the primary even when the primary
+never signed a note (it may be down for good). A valid note still wins, a revoking one too. With neither, nothing the
+standby signs is taken: not_delegated."""
 import os
 from qnx_common import Refused, open_env, read_json, valid_pub, write_json
 
 FILE = "delegation.json"
+BROKER_FILE = "standby-broker.json"                        # (1.6.5) the standby key the broker names
 KIND = "delegation"
 
 
@@ -39,15 +44,28 @@ def take(state_dir, primary, env):
     return True
 
 
+def take_broker(state_dir, pub):
+    """(1.6.5) Keep the standby key the broker named ("" when it names none). True when it changed."""
+    pub = pub if isinstance(pub, str) and (pub == "" or valid_pub(pub)) else None
+    if pub is None:
+        return False
+    path = os.path.join(state_dir, BROKER_FILE)
+    if (read_json(path) or {}).get("standby_public_key") == pub:
+        return False
+    write_json(path, {"standby_public_key": pub})
+    return True
+
 def standby_key(state_dir, primary):
-    """The standby's key the primary named in the kept note, or "" (no note, revoked, expired, damaged)."""
+    """The standby's key: the one the primary named in the kept note (a note with no key: revoked, ""); with no valid
+    note, the one the broker names (1.6.5); else ""."""
     env = read_json(os.path.join(state_dir, FILE))
-    if not env:
-        return ""
-    try:
-        return _check(env, primary)["standby_public_key"] or ""
-    except Refused:
-        return ""
+    if env:
+        try:
+            return _check(env, primary)["standby_public_key"] or ""
+        except Refused:
+            pass                                           # an expired or damaged note: as if there were none
+    pub = (read_json(os.path.join(state_dir, BROKER_FILE)) or {}).get("standby_public_key", "")
+    return pub if isinstance(pub, str) and valid_pub(pub) else ""
 
 
 def signer_of(state_dir, primary, env):
@@ -57,6 +75,6 @@ def signer_of(state_dir, primary, env):
     if cid == "standby":
         pub = standby_key(state_dir, primary)
         if not pub:
-            raise Refused("not_delegated", "no valid delegation note of the primary names the standby")
+            raise Refused("not_delegated", "no valid delegation note of the primary, and no broker, names the standby")
         return pub, "standby"
     return primary, "master"
