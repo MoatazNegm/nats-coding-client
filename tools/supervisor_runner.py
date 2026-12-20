@@ -13,6 +13,9 @@ AI agent of this node) only then. Called by the client as CMD <task_dir>, for on
    While the master is down (no `alive` for 65 minutes) the 30 minutes do not run out: it waits up to the task's hard
    limit (QNX_TASK_TIMEOUT, 6 hours), then ends with claim_timeout. When the master comes back, `claim` goes again
    at once and the 30 minutes start again. A withdraw or drop makes the client stop this runner at once.
+   (1.6.7) The handshake: the client keeps sending the claim by itself (every 2 minutes) until the master's receipt
+   (`got`, tasks/<id>/got.json); the 30 minutes start only once the master has confirmed the claim, so a claim lost on
+   the way never runs out as a missing go.
 4. On go: writes tasks/<id>/handoff.json {task_id, slice, round, repo_dir, base, go_at, task_dir, run, deadline,
    seen}, runs QNX_SUPERVISOR_CMD TASK_ID HANDOFF_PATH when set (the operator's command that wakes the supervisor;
    never required) and waits for the supervisor's answer in the task directory:
@@ -143,6 +146,11 @@ class Gate:
                 return rc
         return self.hand_over()
 
+    def claim_got(self):
+        """(1.6.7) True when the master confirmed this task's claim (the client wrote tasks/<id>/got.json on its got)."""
+        g = read_json(self.f("got.json")) if os.path.exists(self.f("got.json")) else None
+        return isinstance(g, dict) and "claim" in g
+
     def claim(self, first):
         self.rec("event", kind="claim", code="first" if first else "again")    # write before acting (14.2)
         return self.status("claim")
@@ -174,7 +182,9 @@ class Gate:
                 start = t
                 last, tried = (t if self.claim(False) != 3 else None), t
             was_down = down
-            if not down:
+            if not self.claim_got():                       # (1.6.7) the master has not confirmed the claim (got): the
+                start = t                                  # client sends it again by itself; the 30 minutes start only
+            if not down:                                   # once the master has it
                 if t - start >= self.a.claim_timeout:
                     self.rec("event", kind="claim_timeout", code="no_go")
                     return self.refuse("claim_timeout")

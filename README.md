@@ -321,3 +321,16 @@ ends with no result. The master then offers the slice to other clients, never to
   master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
   too. Nothing to set up on the client.
 
+## Every message is acknowledged by the other app (1.6.7)
+
+- Every status the client sends (claim, ask:N, done:..., every code) waits in `status_out` for the master's receipt,
+  the notice `got` carrying that code; the broker's own answer only says the broker has it. Until the receipt comes
+  the client sends the status again by itself, a new signed envelope each time: every 2 minutes, or every 30 minutes
+  while the master is not seen (the broker keeps the message for it); at once when any notice of the master arrives.
+  A status is never sent again after a week, nor once its task is withdrawn or dropped.
+- A result the master has not confirmed (`received`) goes again after 2 minutes the same way (was 10 minutes, and only
+  on `alive`).
+- The go-ahead gate counts the 30 minutes of a claim only from the master's receipt of it (`tasks/<id>/got.json`), so a
+  claim lost on the way can't end as `claim_timeout`; only the hard limit ends an unconfirmed wait.
+- The master sends a notice again until this app answers it (every 2 minutes); a repeat of go, reject, answered,
+  drop, warn_loop, done_ask or withdraw is answered and not taken as a new one.

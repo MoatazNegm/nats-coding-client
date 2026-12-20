@@ -155,7 +155,12 @@ def test_go_handoff_result(d):
 
 def test_claim_timeout(d):
     r = Run(d, "timeout", limit=8.0)
-    done = r.go()
+
+    async def confirm(r):                           # (1.6.7) the master confirms the claim (got); no go follows
+        await r.wait_for(lambda: "claim" in r.states())
+        r.note("got", code="claim")
+
+    done = r.go(confirm)
     st = r.states()
     seen = cr.run(argparse.Namespace(cmd="seen", state_dir=r.sd, slice=r.tid))
     ev = r.events()
@@ -165,6 +170,14 @@ def test_claim_timeout(d):
          not os.path.exists(r.f("handoff.json")) and seen["status"] == "new" and seen["failures"] == 0 and
          ["claim_timeout", "no_go"] in ev and ["claim", "again"] in ev,
          "claim_timeout: the client refuses the task with NO result and no failure (done as refused, nothing in the outbox)")
+    r2 = Run(d, "unconfirmed", limit=3.5)
+    done2 = r2.go()
+    ev2 = r2.events()
+    step(done2.get("code") == "claim_timeout" and ["claim_timeout", "hard_limit"] in ev2 and
+         ["claim_timeout", "no_go"] not in ev2 and 2.4 < r2.elapsed < 3.4 and
+         any(e["code"] == "claim" for e in r2.cl.st.get("status_out", {}).values()),
+         "(1.6.7) a claim the master never confirmed (no got) never runs out as a missing go: the client keeps it to send "
+         "again by itself, and only the hard limit ends the wait")
 
 
 def test_master_down(d):
@@ -191,6 +204,8 @@ def test_master_down(d):
     async def back(r):
         await asyncio.sleep(1.5)
         q.write_json(os.path.join(r.sd, "master_seen.json"), {"last_alive": q.now()})   # alive again
+        await r.wait_for(lambda: r.states().count("claim") >= 2)
+        r.note("got", code="claim")
 
     t0 = time.monotonic()
     done3 = r3.go(back)

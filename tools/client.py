@@ -75,11 +75,18 @@ CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4):
 # (coder 1.6) the master's notices of plan sections 5, 12 and 13. Each one carries only {to, type, task_id} and, for
 # some, one short code (code); `alive` names no task (task_id ""). They are recorded (notices/<task>.jsonl) for the
 # client supervisor, who acts on them: go, reject, answered, warn_loop are only recorded here.
-NOTICE_NEW = ("alive", "received", "go", "reject", "answered", "drop", "warn_loop", "done_ask", "update")
+NOTICE_NEW = ("alive", "received", "go", "reject", "answered", "drop", "warn_loop", "done_ask", "update",
+              "got")                       # (1.6.7) got: the master's receipt of one status of this client (code = it)
+NOTICE_ONCE = ("go", "reject", "answered", "drop", "warn_loop", "done_ask", "withdraw")   # (1.6.7) a repeat is not new
 DONE_ASK_RE = re.compile(r"^[1-5]$")        # (1.6.0) done_ask: the master's ask number for the done stats, 1..5
 NOTICE_FIELDS = {"to", "type", "task_id", "code"}
 MASTER_FILE = "_master"                      # notices/_master.jsonl: notices that name no task (alive)
-RESEND_AFTER = 600                           # a result sent this long ago with no `received` goes again on `alive`
+RESEND_AFTER = 120                           # a result sent this long ago with no `received` goes again (1.6.7: 2 minutes)
+STATUS_RETRY = 120                           # (1.6.7) a status the master has not confirmed (no got) goes again this often
+STATUS_RETRY_AWAY = 1800                     # (1.6.7) ... this often while the master is not seen (the broker keeps it)
+MASTER_FRESH_S = 35 * 60                     # (1.6.7) a notice of the master this recent: it counts as up (alive is 30 min)
+STATUS_LIFE = 7 * 86400                      # (1.6.7) an unconfirmed status is sent again for a week at most
+STATUS_OUT_MAX = 300
 MASTER_DOWN_S = 65 * 60                      # no `alive` this long: the master is down (plan 13.4)
 BROKER_DOWN_S = 5 * 60                       # not connected or not registered this long: the broker is unreachable
 # (coder 1.6) the status codes a client supervisor sends (./app.sh status TASK CODE): the agreed vocabulary only, so
@@ -223,6 +230,8 @@ def check_new_notice(d):
         raise Refused("bad_notice")
     if d["type"] == "done_ask" and not (isinstance(d.get("code"), str) and DONE_ASK_RE.fullmatch(d["code"])):
         raise Refused("bad_notice")                  # (1.6.0) the ask number 1..5 is required
+    if d["type"] == "got" and not isinstance(d.get("code"), str):
+        raise Refused("bad_notice")                  # (1.6.7) the status it confirms is required
     return d
 
 
@@ -334,7 +343,7 @@ class Client:
         for s in (signal.SIGTERM, signal.SIGINT):
             asyncio.get_event_loop().add_signal_handler(s, self.stop.set)
         tasks = [asyncio.ensure_future(self.announce_loop()), asyncio.ensure_future(self.worker()),
-                 asyncio.ensure_future(self.requests_loop())]
+                 asyncio.ensure_future(self.requests_loop()), asyncio.ensure_future(self.status_loop())]
         self.wake.set()
         await self.stop.wait()
         for t in tasks:
@@ -581,6 +590,17 @@ class Client:
         tid, typ = str(d.get("task_id", "")), d.get("type")
         if typ in NOTICE_NEW:
             check_new_notice(d)
+        self.master_seen()                                                  # (1.6.7) any note of the master: it is up
+        if typ in NOTICE_ONCE:                                              # (1.6.7) the master sends a note again
+            once = "%s|%s|%s" % (typ, tid, d.get("code", ""))               # until this app answers it: a repeat is
+            seen = self.st.setdefault("notices_once", {})                   # answered, never taken as a new one
+            if once in seen:
+                self.log("notice", typ, "for", tid or "-", "came again (the answer to the first was lost): answered again")
+                return {"ok": True, "again": True}
+            seen[once] = now()
+            if len(seen) > 2000:
+                for k in sorted(seen, key=seen.get)[:len(seen) - 2000]:
+                    seen.pop(k, None)
         if typ == "session":
             self.st["sessions"][tid] = d
             self.session_ev.set()
@@ -612,10 +632,13 @@ class Client:
                 self.log("repo_received for", tid, ": this client holds no result repo of it (removed already)")
         elif typ == "withdraw":
             self.cancel_task(tid)
+            self.status_forget(tid)
+        elif typ == "got":                                                  # (1.6.7) the master has this status
+            self.status_got(tid, d["code"])
         elif typ == "alive":                                                # (coder 1.6) the master is up
-            write_json(self.p("master_seen.json"), {"last_alive": now()})
             if self.resend_unreceived():                                    # results it may never have had
                 asyncio.ensure_future(self.flush_outbox())
+            self.status_due_now()                                           # (1.6.7) and statuses it never confirmed
         elif typ == "update":                                               # (1.6.1) the master does not know this
             write_json(self.p("update_needed.json"), {"at": now(), "release": release_hash()[:32],  # release: the
                                                       "code": d.get("code", "")})   # supervisor updates the app
@@ -628,6 +651,7 @@ class Client:
             if bar_add(self.dir, slc, tid, d.get("code", "")):
                 self.log("slice", slc, "barred: the master told this client to drop", tid, d.get("code", ""))
             self.cancel_task(tid)
+            self.status_forget(tid)
         elif typ == "done_ask":                                             # (1.6.0) the master has no done stats:
             self.log("notice done_ask", d["code"], "for", tid, "(the supervisor sends the done: status again; recorded: "
                      "./app.sh notices %s)" % tid)                          # the client supervisor answers it
@@ -729,8 +753,7 @@ class Client:
         task = self.st["tasks"][tid]["env"]["data"]
         try:
             # a status lives as long as its task (not 5 minutes): the broker keeps it for a master that is away
-            await self.nc.request(S.up(self.cid, "status"), self.sealed("status", {"task_id": tid, "state": "started"},
-                                  task_id=tid, expires_at=result_expiry(task["expires_at"])), timeout=5)
+            await self.send_status(tid, "started")                  # (1.6.7) kept until the master confirms it
         except Exception:
             pass
         self.log("task started", tid)
@@ -909,7 +932,71 @@ class Client:
         self.log("progress of", tid, "sent:", phase, "(acknowledged)" if ok else "(NOT acknowledged)")
         return ok
 
-    async def send_status(self, tid, code):
+    # ---------- (1.6.7) the handshake of a status: sent again until the master's receipt (got) ----------
+    def master_seen(self):
+        """Any accepted note of the master (alive, got, go ...) says it is up now."""
+        write_json(self.p("master_seen.json"), {"last_alive": now()})
+
+    def master_fresh(self, t=None):
+        la = (read_json(self.p("master_seen.json")) or {}).get("last_alive")
+        return isinstance(la, int) and (t or now()) - la < MASTER_FRESH_S
+
+    def status_keep(self, tid, code, at_broker):
+        """A status waits in status_out until the master's got for it: {task_id, code, first, last, tries, broker}."""
+        so = self.st.setdefault("status_out", {})
+        key = tid + "|" + code
+        e = so.get(key) or {"task_id": tid, "code": code, "first": now(), "tries": 0}
+        e.update(last=now(), tries=e["tries"] + 1, broker=bool(at_broker) or bool(e.get("broker")))
+        so[key] = e
+        if len(so) > STATUS_OUT_MAX:
+            for k in sorted(so, key=lambda k: so[k]["first"])[:len(so) - STATUS_OUT_MAX]:
+                so.pop(k, None)
+        self.save()
+
+    def status_got(self, tid, code):
+        e = self.st.setdefault("status_out", {}).pop(tid + "|" + code, None)
+        td = self.p("tasks", tid)
+        if os.path.isdir(td) and not os.path.islink(td):                    # tasks/<tid>/got.json {code: time}
+            g = read_json(os.path.join(td, "got.json")) or {}
+            g[code] = now()
+            write_json(os.path.join(td, "got.json"), g)
+        self.log("status", code, "of", tid, "confirmed by the master (got)" + (" after %d tries" % e["tries"] if e else ""))
+
+    def status_forget(self, tid):
+        so = self.st.setdefault("status_out", {})
+        for k in [k for k, e in so.items() if e["task_id"] == tid]:
+            so.pop(k, None)
+
+    def status_due_now(self):
+        """The master is seen again: every status it has not confirmed goes at the next round."""
+        for e in self.st.setdefault("status_out", {}).values():
+            e["last"] = 0
+
+    async def status_loop(self):
+        """Every 10 s: a status not confirmed goes again, a NEW signed envelope each time: every STATUS_RETRY (2 min)
+        while the broker did not take it or the master is seen; every STATUS_RETRY_AWAY (30 min) while the broker has
+        it and the master is away (the broker keeps it for the master); at once when the master is seen again. A
+        result the master has not confirmed goes again the same way. Never after a week, nor for a task withdrawn."""
+        results_last = 0
+        while True:
+            await asyncio.sleep(10)
+            if not self.nc.is_connected:
+                continue
+            t, fresh = now(), self.master_fresh()
+            for key, e in list(self.st.setdefault("status_out", {}).items()):
+                if t - e["first"] > STATUS_LIFE:
+                    self.st["status_out"].pop(key, None)
+                    self.log("status", e["code"], "of", e["task_id"], "never confirmed by the master in a week: no more tries")
+                    continue
+                wait = STATUS_RETRY if (fresh or not e.get("broker")) else STATUS_RETRY_AWAY
+                if t - e.get("last", 0) >= wait:
+                    await self.send_status(e["task_id"], e["code"], again=True)
+            if fresh and t - results_last >= RESEND_AFTER:
+                results_last = t
+                if self.resend_unreceived():
+                    await self.flush_outbox()
+
+    async def send_status(self, tid, code, again=False):
         """(coder 1.6) One signed status {task_id, state: CODE} of the client supervisor (claim, ack:reject, ask:N,
         drop:ambiguous, exhausted, appeal:REASON, claim_timeout, p:ROLE:mM:eE:STEP:aN, done:mM:eE:kN:sN). Sent once, now: the answer
         says whether the broker took it (rc 3: not sent, the supervisor sends it again)."""
@@ -918,13 +1005,22 @@ class Client:
             res = loads((await self.nc.request(S.up(self.cid, "status"), self.sealed(
                 "status", {"task_id": tid, "state": code}, task_id=tid, expires_at=exp), timeout=5)).data)
         except Exception as e:
-            self.log("status", code, "of", tid, "NOT sent:", type(e).__name__)
-            return {"ok": False, "rc": 3, "msg": "NOT sent: the broker did not answer (%s); send it again" % type(e).__name__}
+            self.status_keep(tid, code, False)                     # (1.6.7) kept: the client sends it again by itself
+            self.log("status", code, "of", tid, "NOT sent:", type(e).__name__, "(sent again by itself every 2 minutes)")
+            return {"ok": False, "rc": 3, "msg": "NOT sent: the broker did not answer (%s); the client sends it again "
+                                                 "by itself every 2 minutes until the master confirms it" % type(e).__name__}
         if not res.get("ok"):
+            self.st.setdefault("status_out", {}).pop(tid + "|" + code, None)
+            self.save()
             self.log("status", code, "of", tid, "refused by the broker:", res.get("code"))
             return {"ok": False, "msg": "REFUSED: %s (by the broker)" % res.get("code", "")}
-        self.log("status", code, "of", tid, "sent (acknowledged by the broker)")
-        return {"ok": True, "msg": "status %s of %s sent: acknowledged by the broker" % (code, tid)}
+        if not again or tid + "|" + code in self.st.setdefault("status_out", {}):   # a got that came meanwhile ends it
+            self.status_keep(tid, code, True)
+        self.log("status", code, "of", tid, "sent%s (acknowledged by the broker; waits for the master's receipt)" %
+                 (" again" if again else ""))
+        return {"ok": True, "msg": "status %s of %s sent: acknowledged by the broker; the client sends it again every "
+                                   "2 minutes until the master confirms it (got)" % (code, tid)}
+
 
     async def requests_loop(self):
         """The commands of the fixer (./app.sh result, ./app.sh progress) reach the running client as request files

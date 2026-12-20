@@ -112,6 +112,11 @@ gate does for each task, so you can read your records and `./app.sh notices T`:
 - It records `claim` (`records event --kind claim`) and sends the status `claim`; again every 10 minutes while the
   master is up. 30 minutes with no `go`: it records and sends `claim_timeout` and ends the task with no result (no
   failure). While the master is down it waits up to the 6-hour limit. A `withdraw` or `drop` stops it at once.
+- (1.6.7) **The handshake**: every status this client sends (`claim`, `ask:N`, `done:...`, every code) waits for the
+  master's receipt (the notice `got` with that code). Until it comes, the client sends it again by itself every 2
+  minutes (every 30 minutes while the master is not seen; at once when it is seen again). The 30 minutes of a claim
+  start only once the master confirmed the claim, so a claim lost on the network never ends as `claim_timeout`.
+  `./app.sh status T CODE` that answers exit 3 (not sent) is kept and sent again by the client: no need to repeat it.
 - On `go` it records `handoff` and writes `<state>/tasks/<T>/handoff.json`:
   `{"task_id": T, "slice": S, "round": N, "repo_dir": REPO, "base": BASE, "go_at": time, "task_dir": DIR,
   "run": "<8 hex>", "deadline": time, "seen": {"status", "next_step", "last_model", "last_effort"}}`.

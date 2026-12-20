@@ -281,6 +281,63 @@ def test_notices(d):
     return cl
 
 
+def test_handshake(d):
+    """(1.6.7) every status waits for the master's receipt (got) and goes again by itself; a repeated notice is not new."""
+    d = os.path.join(d, "hs")
+    os.makedirs(d, mode=0o700)
+    mkey, seq = q.Key(q.new_seed()[0]), q.SeqStore()
+    cl = make_client(d, mkey.pub)
+    tid = "s-a1b2c3d4-r1"
+    os.makedirs(os.path.join(cl.dir, "tasks", tid), mode=0o700)
+    loop = asyncio.new_event_loop()
+    run = loop.run_until_complete
+    cl.nc = FakeNC(fail=True)                                  # the network is gone: not sent, kept
+    a1 = run(cl.send_status(tid, "claim"))
+    e1 = dict(cl.st["status_out"].get(tid + "|claim") or {})
+    cl.nc = FakeNC()                                           # back: the round sends it again
+    cl.st["status_out"][tid + "|claim"]["last"] = 0
+    async def one_round():
+        t = asyncio.ensure_future(cl.status_loop())
+        await asyncio.sleep(10.3)
+        t.cancel()
+    q.write_json(os.path.join(cl.dir, "master_seen.json"), {"last_alive": q.now()})
+    run(one_round())
+    again = [e["data"]["state"] for s_, e in cl.nc.sent if s_.endswith(".up.status")]
+    e2 = dict(cl.st["status_out"].get(tid + "|claim") or {})
+    out = cl.take_notice(notice(mkey, seq, cl.cid, "got", tid, code="claim"))
+    gone = tid + "|claim" not in cl.st["status_out"]
+    g = q.read_json(os.path.join(cl.dir, "tasks", tid, "got.json")) or {}
+    step(a1.get("rc") == 3 and e1.get("broker") is False and again == ["claim"] and e2.get("broker") is True and
+         e2.get("tries") == 2 and out == {"ok": True} and gone and "claim" in g,
+         "(1.6.7) a status the broker never took is kept and goes again by itself; once the broker has it, it still "
+         "waits for the master's receipt (got), which ends it (tasks/<id>/got.json)")
+    # while the master is away (no note of it for 35 minutes) a status the broker took goes again only every 30 minutes;
+    # a note of the master (alive) makes every unconfirmed status go at once
+    cl.nc = FakeNC()
+    run(cl.send_status(tid, "ask:1"))
+    q.write_json(os.path.join(cl.dir, "master_seen.json"), {"last_alive": q.now() - 4000})
+    cl.st["status_out"][tid + "|ask:1"]["last"] = q.now() - 300
+    n0 = len(cl.nc.sent)
+    run(one_round())
+    away = len(cl.nc.sent) - n0
+    cl.take_notice(notice(mkey, seq, cl.cid, "alive"))
+    run(one_round())
+    back = [e["data"]["state"] for s_, e in cl.nc.sent[n0:] if s_.endswith(".up.status")]
+    step(away == 0 and back == ["ask:1"],
+         "(1.6.7) the master away: no resend flood (the broker keeps it); the master seen again: it goes at once")
+    # the master sends a notice again until this app answers: a repeat is answered and not taken as a new one
+    o1 = cl.take_notice(notice(mkey, seq, cl.cid, "reject", tid, code="bad_patch"))
+    o2 = cl.take_notice(notice(mkey, seq, cl.cid, "reject", tid, code="bad_patch"))
+    recs = lines(os.path.join(cl.dir, "notices", tid + ".jsonl"))
+    o3 = cl.take_notice(notice(mkey, seq, cl.cid, "withdraw", tid))
+    step(o1 == {"ok": True} and o2 == {"ok": True, "again": True} and
+         len([x for x in recs if x["data"]["type"] == "reject"]) == 1 and o3 == {"ok": True} and
+         not any(e["task_id"] == tid for e in cl.st["status_out"].values()),
+         "(1.6.7) a notice the master sends again (its first answer was lost) is answered and kept once; a withdraw "
+         "ends the statuses of that task that wait for a receipt")
+    loop.close()
+
+
 def test_health(d, cl):
     sd = cl.dir
     t = q.now()
@@ -463,13 +520,13 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.6.6" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.6.7" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.6.6" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.6.7" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
          "version 1.6.5 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
@@ -529,6 +586,7 @@ def main():
     try:
         cl = test_notices(d)
         test_health(d, cl)
+        test_handshake(d)
         test_records(d)
         test_done(d)
         test_app(d)
