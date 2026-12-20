@@ -240,6 +240,18 @@ def test_giveup(d):
     step(done.get("outcome") == "refused" and done.get("code") == "drop:ambiguous" and r.states()[-1] == "drop:ambiguous"
          and not r.cl.st["outbox"] and ["giveup", "drop:ambiguous"] in r.events(),
          "giveup.json {code: drop:ambiguous}: the status drop:ambiguous goes, the task ends with no result")
+    rn = Run(d, "notrepro", limit=8.0)
+
+    async def supn(r):
+        await r.wait_for(lambda: "claim" in r.states())
+        r.note("go")
+        await r.wait_for(lambda: os.path.exists(r.f("handoff.json")))
+        answer(r.f("giveup.json"), {"code": "not_reproducible"})
+
+    donen = rn.go(supn)
+    step(donen.get("outcome") == "refused" and donen.get("code") == "not_reproducible" and
+         rn.states()[-1] == "not_reproducible" and not rn.cl.st["outbox"],
+         "(1.6.6) giveup.json {code: not_reproducible}: the master learns that this client found nothing to fix; no result")
     r2 = Run(d, "exhausted", limit=8.0)
     cr.run(argparse.Namespace(cmd="exhausted", state_dir=r2.sd, slice="s-7k2q9xw4"))
     done2 = r2.go()

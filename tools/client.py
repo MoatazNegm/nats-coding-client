@@ -86,7 +86,7 @@ BROKER_DOWN_S = 5 * 60                       # not connected or not registered t
 # nothing but a short code of a known form travels. started / progress / files_received are this program's own.
 # (1.6.0) done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>: the done stats of the task (client_records.DONE_RE), at most
 # 64 characters like every code (CODE_RE)
-STATUS_CODE_RE = re.compile(r"^(claim|ack:reject|drop:ambiguous|exhausted|claim_timeout|ask:[1-9][0-9]{0,2}"
+STATUS_CODE_RE = re.compile(r"^(claim|ack:reject|drop:ambiguous|exhausted|not_reproducible|claim_timeout|ask:[1-9][0-9]{0,2}"
                             r"|appeal:[a-z][a-z0-9_]{0,31}"
                             r"|done:m[A-Za-z0-9_.-]{1,40}:e[A-Za-z0-9_.-]{1,40}:k[1-9][0-9]{0,8}:s[1-9][0-9]{0,8}"
                             r"|p:[a-z][a-z0-9_-]{0,23}:m[0-9]{1,2}:e[0-9]{1,2}:[a-z][a-z0-9_-]{0,23}:a[0-9]{1,3})$")
@@ -100,7 +100,7 @@ ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 RUNNER_PASS = ("QNX_SUPERVISOR_CMD",)     # (coder 1.6) the operator's own settings for the shipped gate runner
 # (coder 1.6) the codes with which a runner ends a task with NO result (tasks/<id>/refused.json): each is a refusal
 # that counts as no failure, never a verdict on work (plan 13.1: claim_timeout; section 7: exhausted, drop:ambiguous)
-REFUSALS = ("claim_timeout", "exhausted", "drop:ambiguous", "barred")
+REFUSALS = ("claim_timeout", "exhausted", "drop:ambiguous", "barred", "not_reproducible")   # (1.6.6) not_reproducible
 SECRET_NAME_RE = re.compile(r"(?i)token|secret|passw|credential|private|api_?key|_key$|^key|auth|seed|cookie")
 
 def runner_env_names(text):
@@ -193,7 +193,7 @@ def drop_entry(p):
 def check_status_code(c):
     """(coder 1.6) A status code of the client supervisor: CODE_RE and one of the agreed forms (STATUS_CODE_RE)."""
     if not isinstance(c, str) or not CODE_RE.fullmatch(c) or not STATUS_CODE_RE.fullmatch(c):
-        raise Refused("bad_status_code", "one of claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, "
+        raise Refused("bad_status_code", "one of claim, ack:reject, ask:N, drop:ambiguous, exhausted, not_reproducible, appeal:REASON, "
                                          "claim_timeout, p:ROLE:mN:eN:STEP:aN, done:mMODEL:eEFFORT:kN:sN (64 at most)")
     return c
 

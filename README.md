@@ -304,6 +304,14 @@ newer VERSION is skipped.
   `not_a_checkout` (the image's own copy), each with the host step. They also read a clone owned by another user
   (git's safe.directory).
 
+## A problem that does not happen (1.6.6)
+
+When the coder finds that the problem in the task does not happen and no code is needed (`NOT_REPRODUCIBLE`), the
+supervisor makes sure once: a new coder one step up the ladder tries again, told nothing of the first one's finding.
+Still not reproducible: it gives up with `not_reproducible` (`giveup.json`); the gate sends that status and the task
+ends with no result. The master then offers the slice to other clients, never to this one again, and closes it as
+"no fix needed" when no other client is left.
+
 ## An active standby is followed like the primary (1.6.5)
 
 - A client follows a standby master only with the primary's signed delegation note. When the primary never signed

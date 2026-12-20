@@ -144,6 +144,12 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
    - **3 or fewer non-critical**: the **same coder**, kept waiting with its context, fixes them; the validator checks
      again.
    - **No bug**: go on.
+4a. (1.6.6) **The coder says `NOT_REPRODUCIBLE`** (the problem does not happen; no code is needed): record its run
+   (`records usage`), then make sure once: record the next attempt one step up the ladder (`records attempt ... --step
+   K+1`) and start a NEW coder there, told nothing of the first one's finding. It says `NOT_REPRODUCIBLE` too: end the
+   subagents, `./app.sh records done --slice S --outcome not_reproducible`, and give up with `not_reproducible`
+   (step 7): the master learns that this client found nothing to fix. It hands back a change instead: go on as with
+   any change (step 3). Already at the top of the ladder: give up with `not_reproducible` after the first one.
 5. Before the pull request: `git -C REPO status --porcelain` may name only files that `TASK.md` lets the
    coder change (no stub, no contract file, nothing outside the slice). The secret scan is run by the client program
    before it publishes anything.
@@ -155,8 +161,9 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
    before the pass (you do not send it yourself here). The gate ends with exit 0; the client program scans the change, opens the pull request on the master's
    temp repo and sends the signed result. Only `pass` hands over a change; any other content ends the task as
    `runner_failed` with nothing published.
-7. **Answer the gate: giving up.** Exhausted (step 2 or 4) or still unclear after 5 questions (section 6): write
-   `<task_dir>/giveup.json` = `{"code": "exhausted"}` or `{"code": "drop:ambiguous"}`, whole (`.tmp`, then rename).
+7. **Answer the gate: giving up.** Exhausted (step 2 or 4), still unclear after 5 questions (section 6), or (1.6.6)
+   not reproducible twice (step 4a): write `<task_dir>/giveup.json` = `{"code": "exhausted"}`,
+   `{"code": "drop:ambiguous"}` or `{"code": "not_reproducible"}`, whole (`.tmp`, then rename).
    The gate records it, sends that status (you do not send it yourself) and ends the task with no result.
 8. A `received` notice (`tasks/<T>/received.json`) means the master has it. `alive`-driven re-sending of a result
    with no `received`, and deleting the result repo on `repo_received`, are the client program's job.
