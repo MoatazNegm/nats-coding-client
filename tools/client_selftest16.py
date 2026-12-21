@@ -134,6 +134,16 @@ def test_notices(d):
     gone = refused(lambda: run(take(notice(skey, seq, cid, "alive", signer="standby"))), "not_delegated")
     step(by_broker == {"ok": True} and gone and not client_dr.take_broker(sd, "not a key"),
          "(1.6.5) with no note, the standby that the broker names is followed like the primary; none named: refused")
+    k3 = q.Key(q.new_seed()[0])                                             # (1.6.8) a further master of the network
+    no3 = refused(lambda: run(take(notice(k3, seq, cid, "alive", signer="m3"))), "not_delegated")
+    ch = client_dr.take_masters(sd, {"m3": k3.pub, "master": q.Key(q.new_seed()[0]).pub, "m4": "not a key"})
+    by3 = run(take(notice(k3, seq, cid, "alive", signer="m3")))
+    wrong3 = refused(lambda: run(take(notice(q.Key(q.new_seed()[0]), seq, cid, "alive", signer="m3"))), "bad_signature")
+    kept = q.read_json(os.path.join(sd, client_dr.MASTERS_FILE))
+    client_dr.take_masters(sd, {})
+    step(no3 and ch and by3 == {"ok": True} and wrong3 and kept == {"m3": k3.pub} and
+         refused(lambda: run(take(notice(k3, seq, cid, "alive", signer="m3"))), "not_delegated"),
+         "(1.6.8) a further master that the broker names is followed (never a primary key from the broker); gone: refused")
     other = q.Key(q.new_seed()[0])
     client_dr.take_broker(sd, other.pub)
     revoke = q.seal(mkey, "delegation", {"standby_public_key": "", "serial": 1}, seq, cid="master")
@@ -144,7 +154,7 @@ def test_notices(d):
     os.remove(os.path.join(sd, client_dr.BROKER_FILE))
     note = q.seal(mkey, "delegation", {"standby_public_key": skey.pub, "serial": 1}, seq, cid="master")
     client_dr.take(sd, mkey.pub, note)
-    step(run(take(notice(skey, seq, cid, "alive", signer="standby"))) == {"ok": True} and len(lines(mf)) == 4,
+    step(run(take(notice(skey, seq, cid, "alive", signer="standby"))) == {"ok": True} and len(lines(mf)) == 5,
          "alive signed by the delegated standby is taken (delegation note of the primary)")
 
     # received / go: marked only for a task this client holds; recorded either way
@@ -273,7 +283,7 @@ def test_notices(d):
     with contextlib.redirect_stdout(o2):
         c.show_notices(sd, TID, last=2)
     two = [json.loads(x) for x in o2.getvalue().splitlines()]
-    step(len(allv) >= 10 and "pw-not-shown" not in o.getvalue() and all("to" not in x and x["signer"] in ("master", "standby")
+    step(len(allv) >= 10 and "pw-not-shown" not in o.getvalue() and all("to" not in x and x["signer"] in ("master", "standby", "m3")
                                                                          for x in allv) and
          [x["type"] for x in two] == ["go", "drop"] and two[1]["code"] == "silent",
          "notices [TASK] [--last N]: decoded data, one JSON line each; a session's passwords are not printed")
@@ -520,13 +530,13 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.6.7" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.6.8" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.6.7" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.6.8" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
          "version 1.6.5 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 

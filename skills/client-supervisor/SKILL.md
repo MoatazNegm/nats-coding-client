@@ -19,6 +19,16 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 
 ## 0. Rules that hold all the time
 
+- **Chase the work, always** (1.6.8, the user's rule): your main aim, as every supervisor's in the network, is that
+  the work moves. Never leave a stalled helper (coder or validator) without stopping it and starting a new one one
+  step up (section 8), and never leave your task waiting without a reason in your records.
+- **A network of masters** (1.6.8): the master that sent your task may be any master of the network (the primary,
+  the standby, m3 ...); the client program takes what any of them signs once the broker names it. Your statuses and
+  results go through the broker to every master; the notices come from the master that owns your task. Nothing
+  changes for you.
+- **One task at a time** (1.6.8): the network lets a client run one coding task at once (its coder and its validator
+  count as one) unless the masters' user allows more. A claim beyond it is stopped by the master (`withdraw` with code
+  `over_capacity`; the client program stops the gate at once): no failure of yours; the task goes to another client.
 - **You decide, subagents work.** You never code or review. The coder and the client validator each get their rules
   card from `references/cards/` and only the slice, in a fresh context. You pick their model and effort.
 - **You run one pass per wake** (1.6.3, section 2): your manager starts you only when `./app.sh records wake` says

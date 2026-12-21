@@ -321,6 +321,18 @@ ends with no result. The master then offers the slice to other clients, never to
   master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
   too. Nothing to set up on the client.
 
+## A network of masters (1.6.8, broker 1.6.0, master 1.8.0)
+
+- The client follows every master of the network: besides the primary (its key file) and the standby (a delegation
+  note or the broker's word, 1.6.5), the further masters m3 .. m9 that the broker names in its answer to every
+  announce (`masters`; kept in `<state>/masters-broker.json`). A task or notice signed by one of them is checked
+  against that key; one the broker does not name is refused `not_delegated`. The primary's key always comes from the
+  key file, never from the broker.
+- The client announces the tag `net.masters` beside its capabilities, so the broker gives it tasks signed by m3 ..
+  m9 (an older client never gets them).
+- A claim beyond the client's capacity (one coding task at a time unless the masters' user allows more) is stopped
+  by the master at once (`withdraw`, code `over_capacity`): no failure; the task goes to another client.
+
 ## Every message is acknowledged by the other app (1.6.7)
 
 - Every status the client sends (claim, ask:N, done:..., every code) waits in `status_out` for the master's receipt,

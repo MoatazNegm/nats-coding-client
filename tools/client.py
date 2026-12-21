@@ -370,7 +370,8 @@ class Client:
         self.old_spool()
         if self.left or not self.nc.is_connected:
             return
-        d = {"capabilities": self.caps, "client_version": announce_version(), "holding": self.holding(),
+        caps = list(self.caps) + ([client_dr.MASTERS_TAG] if client_dr.MASTERS_TAG not in self.caps else [])   # (1.6.8)
+        d = {"capabilities": caps, "client_version": announce_version(), "holding": self.holding(),
              "terms_sha256": self.terms}
         try:
             was = self.info.get("registered")
@@ -392,6 +393,10 @@ class Client:
             if isinstance(res, dict) and "standby_public_key" in res:   # (1.6.5) the standby the broker names
                 if client_dr.take_broker(self.dir, res["standby_public_key"]):
                     self.log("standby named by the broker:", (res["standby_public_key"] or "none")[:8])
+            if isinstance(res, dict) and isinstance(res.get("masters"), dict):   # (1.6.8) every master of the network
+                if client_dr.take_masters(self.dir, res["masters"]):
+                    self.log("masters of the network named by the broker:", ",".join(sorted(
+                        k for k in res["masters"] if k in client_dr.NET_IDS)) or "none besides the pair")
         except Exception as e:
             self.info["registered"] = False
             self.log("announce not answered", type(e).__name__)
