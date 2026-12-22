@@ -54,6 +54,10 @@ rest is for the helper.
 - If you can't start a subagent either, write one line `<UTC time> cannot_start <ID>` to `helpers/manager.log` and
   tell the person who runs you: the supervisor reads that log as a blocked wait.
 
+- **Before you ask your user anything** (1.9.0): SKILL.md section 0, "a solver subagent first", holds for you too.
+  A master's request to update is done at once when no work is in hand: run section 4, then tell the supervisor the
+  version installed so it can answer the master.
+
 ## 4. Updates when the app runs in a container (client 1.6.4)
 
 The container runs the HOST clone of the client app, mounted read-only over the app folder. Updates happen on the

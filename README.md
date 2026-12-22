@@ -339,6 +339,12 @@ as suspicious) one that asks for more code, the app's other functions or how the
   the records and sent to the master as the status `st:<role>:<ev>:r<round>:i<iter>:m<model>:e<effort>[:o<outcome>]`
   (at most 64 characters); the master's stage engine logs every start and finish with its model and effort.
 
+## A solver subagent before the user (1.9.0, master 1.11.0)
+
+Rule (skill section 0): anything the user would have to check goes first to an opus high subagent, which re-reads the
+fitting rules and fixes it; a tool fix is asked of the primary master; approvals stay the user's. A master's update
+request is done as soon as no work is in hand and answered with the installed version (the master chases until then).
+
 ## A network of masters (1.6.8, broker 1.6.0, master 1.8.0)
 
 - The client follows every master of the network: besides the primary (its key file) and the standby (a delegation

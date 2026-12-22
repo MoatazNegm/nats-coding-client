@@ -22,6 +22,25 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 - **Chase the work, always** (1.6.8, the user's rule): your main aim, as every supervisor's in the network, is that
   the work moves. Never leave a stalled helper (coder or validator) without stopping it and starting a new one one
   step up (section 8), and never leave your task waiting without a reason in your records.
+- **Before your user is asked: a solver subagent first** (1.9.0, the user's rule): whenever you (or your manager)
+  hit something your user would have to check and answer, do not ask yet. First start ONE subagent, model opus,
+  effort high (a helper through files, section 8, when you can't start subagents). It re-reads the rules of this
+  skill and of MANAGER.md that fit the situation, looks at the real setup, and tries to fix the problem without
+  asking the user. Where an opus subagent overflows its context on the host, use a lean agent type for the
+  thinking (agent type `Plan`, opus, effort high, where the host has it) and let a sonnet high agent apply it.
+  - It may ask you, its parent, to talk with the primary master about the need and whether it has a solution
+    (section 6a: the broker takes a question only about the slice you hold, so send it with that task, as the
+    problem inside the current fix; with no slice, put it into your answer to the master's next message).
+  - A tool that must be fixed to get past the problem (the client app, a skill rule): the subagent never fixes
+    it here; it asks the primary to fix it (same way), with what fails and the change it proposes. The primary
+    releases it to GitHub, asks everyone to pull at once and records the new version in its database.
+  - When the primary asks you to update: update and restart as soon as no work is in hand (MANAGER.md section 4),
+    then answer with the version installed (`chat answer`). It chases you while you are live until then.
+  - The subagent cannot give approvals. These still go to the user, after it has tried, with its solution ready
+    and one short question: a refusal by the permission check (final: no retry, no workaround), secrets or new
+    credentials, destructive or outward-facing actions, a host reboot, a network change. With no slice in hand
+    and no master message to answer, a need the master alone can meet goes to the user too.
+  - The anonymity rule below holds for the subagent and for every message it asks you to send.
 - **A network of masters** (1.6.8): the master that sent your task may be any master of the network (the primary,
   the standby, m3 ...); the client program takes what any of them signs once the broker names it. Your statuses and
   results go through the broker to every master; the notices come from the master that owns your task. Nothing
