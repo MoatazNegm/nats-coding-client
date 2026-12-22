@@ -157,6 +157,16 @@ def load_key_file(path, release_check=True):
     return kf, key
 
 
+BROKER_URL_RE = re.compile(r"^tls://[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$")
+
+
+class Urls(list):
+    """(1.10.0) Several broker addresses for one connection (a network of brokers): the NATS client takes a list and
+    goes through another broker when one is away; qnx_common.connect asks the address for its tls:// start."""
+    def startswith(self, p):
+        return all(u.startswith(p) for u in self)
+
+
 NOT_JUDGED = ("not_open", "not_assigned", "task_hash_mismatch")   # a refusal of the master, not a verdict on a result
 
 def judged(d):
@@ -306,6 +316,25 @@ class Client:
         """A NEW signed envelope, encoded. (1.3.0) Never larger than MSG_MAX: Refused too_large, nothing is sent."""
         return check_msg_size(canon(seal(self.key, kind, data, self.seq, task_id=task_id, expires_at=expires_at)))
 
+    def brokers(self):
+        """(1.10.0, broker 1.8.0) The brokers this client may use: its key file's first, then every broker of the
+        network the dispatcher named (brokers.json, from the announce answer). One address alone: as before. Every
+        broker shows a certificate of the authority this key file pins."""
+        out = [self.kf["broker_url"]]
+        for u in (read_json(self.p("brokers.json")) or {}).get("brokers") or []:
+            if isinstance(u, str) and BROKER_URL_RE.match(u) and u not in out:
+                out.append(u)
+        return out[0] if len(out) == 1 else Urls(out)
+
+    def learn_brokers(self, urls):
+        if not isinstance(urls, list):
+            return False
+        ok = [u for u in urls if isinstance(u, str) and BROKER_URL_RE.match(u)][:9]
+        if not ok or ok == (read_json(self.p("brokers.json")) or {}).get("brokers"):
+            return False
+        write_json(self.p("brokers.json"), {"brokers": ok, "at": now()})
+        return True
+
     def holding(self):
         return ([self.st["running"]] if self.st["running"] else []) + list(self.st["queue"])
 
@@ -331,16 +360,16 @@ class Client:
             self.log("connected again: announcing again, holding", len(self.holding()))
             asyncio.ensure_future(self.announce())            # after a reconnect: announce again, with holding
         try:
-            probe = await connect(self.kf["broker_url"], self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"],
+            probe = await connect(self.brokers(), self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"],
                                   name="qnx-client-probe", allow_reconnect=False)   # a refusal shows at once
             await probe.close()
-            self.nc = await connect(self.kf["broker_url"], self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"],
+            self.nc = await connect(self.brokers(), self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"],
                                     name="qnx-client", error_cb=err, disconnected_cb=disc, reconnected_cb=reco)
         except Exception as e:
             self.info["refused"] = "connect_failed"; self.save()
             die("cannot connect: %s" % (str(e)[:120] or type(e).__name__), 4)
         self.info["connected"] = True
-        self.log("client up: connected to", self.kf["broker_url"], "as", self.cid, "capabilities", ",".join(self.caps),
+        self.log("client up: connected to", (self.nc.connected_url.netloc if self.nc.connected_url else self.kf["broker_url"]), "as", self.cid, "capabilities", ",".join(self.caps),
                  "queue", len(self.st["queue"]), "running", self.st["running"] or "-")
         write_pid(self.p("client.pid"))                   # number + start time: the identity test of every reader
         await self.nc.subscribe(S.down(self.cid, "*"), queue="one", cb=self.on_down)
@@ -397,6 +426,9 @@ class Client:
             if isinstance(res, dict) and "standby_public_key" in res:   # (1.6.5) the standby the broker names
                 if client_dr.take_broker(self.dir, res["standby_public_key"]):
                     self.log("standby named by the broker:", (res["standby_public_key"] or "none")[:8])
+            if isinstance(res, dict) and self.learn_brokers(res.get("brokers")):   # (1.10.0) a network of brokers
+                self.log("brokers of the network named by the broker:", ", ".join(res["brokers"]),
+                         "(used from the next connection on)")
             if isinstance(res, dict) and isinstance(res.get("masters"), dict):   # (1.6.8) every master of the network
                 if client_dr.take_masters(self.dir, res["masters"]):
                     self.log("masters of the network named by the broker:", ",".join(sorted(

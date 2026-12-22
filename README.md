@@ -321,6 +321,12 @@ ends with no result. The master then offers the slice to other clients, never to
   master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
   too. Nothing to set up on the client.
 
+## Several brokers (1.10.0, broker 1.8.0)
+
+When the brokers of the network are joined (broker 1.8.0), the announce answer names them; the client keeps them
+(`brokers.json` in its state directory) and connects through any of them from its next connection on, its key file's
+broker first in the list. Every broker shows a certificate of the authority the key file pins, so no key file changes.
+
 ## Talking with the masters (1.8.0, broker 1.7.0, master 1.10.0)
 
 `./app.sh chat ...` (tools/client_chat.py): any master may write to this client (talk, ask, do); the program checks

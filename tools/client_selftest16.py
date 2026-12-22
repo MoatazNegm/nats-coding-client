@@ -530,15 +530,15 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.9.0" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.10.0" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.9.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.10.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.9.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.10.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):
@@ -696,6 +696,22 @@ def test_chat(d):
     loop.close()
 
 
+def test_brokers(d):
+    """(1.10.0, broker 1.8.0) the brokers of the network: learned from the announce answer, used with the key file's."""
+    d = os.path.join(d, "brokers")
+    os.makedirs(d, mode=0o700)
+    cl = make_client(d, q.Key(q.new_seed()[0]).pub)
+    one = cl.brokers()
+    l1 = cl.learn_brokers(["tls://b1.example:4222", "tls://b2.example:4222", "http://bad:1", "tls://bad host:1"])
+    l2 = cl.learn_brokers(["tls://b1.example:4222", "tls://b2.example:4222"])
+    l3 = cl.learn_brokers("tls://x:1")
+    many = cl.brokers()
+    step(one == "tls://localhost:4222" and l1 and not l2 and not l3 and list(many) == [
+         "tls://localhost:4222", "tls://b1.example:4222", "tls://b2.example:4222"] and many.startswith("tls://"),
+         "(1.10.0) the brokers the dispatcher names are kept (a bad address left out) and used beside the key file's; "
+         "one broker alone: as before")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dir", required=True)
@@ -712,6 +728,7 @@ def main():
         test_wake(d)
         test_stages(d)
         test_chat(d)
+        test_brokers(d)
     except Exception as e:
         import traceback
         traceback.print_exc()
