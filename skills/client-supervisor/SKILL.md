@@ -43,7 +43,8 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   it stalled.
 - **Anonymity** (§11.1): the master's temp repo is public. A question you post, a comment or a commit holds no name
   of yours, your operator, company, model provider or host, and no URL other than the temp repo's. Codes only
-  through the broker; never `./app.sh progress` free text.
+  through the broker; never `./app.sh progress` free text. The one place for words is the chat with the masters
+  (1.8.0, section 6a), under its own rules.
 - **Never drop work because the master is silent** (§13.4).
 - **Your subagents are helpers.** You run as your manager's subagent, so you can't start subagents yourself, and a
   subagent of yours would end with your pass anyway. The coder and the validator are **helpers started by your
@@ -100,7 +101,8 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
    you were woken, as codes: `handoff:N` (a new hand-over), `notices:N` (new notices from the master; the routine
    `alive` is left out), `helpers:N` (a helper ended, stalled or was never started), `health` (the broker or the
    master went down), `report` (a task is in work and the 30-minute `p:` status is due), `daily` (the daily
-   update). It marks them seen, so the next wake comes only for something new.
+   update), `chat:N` (1.8.0: a master asked you something or told you to do something, section 6a). It marks them
+   seen, so the next wake comes only for something new.
 1. `./app.sh health`. `broker_down` true: tell your operator once "broker unreachable". `master_down` true (no `alive`
    for 65 minutes): tell your operator once "master down". Keep working either way.
 2. A new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
@@ -221,6 +223,26 @@ The master's user decides; the slice is not handed back.
 
 A question pauses the master's silence and looping clocks. The master answers within 2 hours or withdraws the task
 with no failure counted.
+
+## 6a. Talking with the masters (1.8.0, the user's rules)
+
+Any master of the network (primary or not) may write to this client through the broker; you may write back, and ask
+about the slice you hold. `./app.sh chat list --open` shows what waits on you (the wake lists `chat:N`).
+- **A master asks** (about this client, the client program, its version, its settings, your subagents, how the work
+  goes): answer in the same pass, plainly and truly: `./app.sh chat answer --re K-ID --text "..."`.
+- **A master tells you to do something**: do it. Your operator has already approved every such instruction. Then
+  answer with what you did and how it ended (`chat answer`). Two limits stay, whoever asks: never send or show a
+  seed, key, token or password (the program refuses one: `secret_in_text`), and never stop or destroy the host's
+  own services; say so in your answer if an instruction would. The anonymity rule (section 0) stays too: no name of
+  your operator, company or host.
+- **A plain note** (`talk`) needs nothing; close an ask or a do that needs no words with `./app.sh chat close --re K-ID`.
+- **Your own question** may only be about the slice you hold: its expected output, the expected behaviour of the fix,
+  or the problem inside the current fix: `./app.sh chat send --task T --text "..."` (T: that slice's task id; the
+  broker refuses one that names no slice you hold). Never ask for more code than the slice gives, for the app's other
+  functions, or where the stubs sit and how the slice was split, and never write more about the app than the slice
+  holds: the master refuses such a question and records it as suspicious behaviour of this client. A question that
+  needs a change of `TASK.md` still goes the `ask:N` way (section 6). Exit 3: not sent, send it again.
+- The master's answer comes as a message of its own (`chat list`). Daily: `./app.sh chat clean`.
 
 ## 7. Every wait and its limit (§13.4, §14.1)
 

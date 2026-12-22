@@ -321,6 +321,15 @@ ends with no result. The master then offers the slice to other clients, never to
   master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
   too. Nothing to set up on the client.
 
+## Talking with the masters (1.8.0, broker 1.7.0, master 1.10.0)
+
+`./app.sh chat ...` (tools/client_chat.py): any master may write to this client (talk, ask, do); the program checks
+the master's signature, keeps each message once (`chat-in.jsonl`, mode 600) and confirms it at once. The supervisor
+answers asks and does instructions (the operator has approved them; never a secret, never the host's services). A
+question of this client names the slice it holds (`chat send --task T`) and is about that slice's output or the
+behaviour of the fix only; the broker refuses one that names no slice held here, and the master refuses (and records
+as suspicious) one that asks for more code, the app's other functions or how the slice was split.
+
 ## Stages by script (1.7.0, master 1.9.0)
 
 - `./app.sh next T`: the next step of the work by the records and the ladder (`QNX_LADDER="MODEL:EFFORT,EFFORT;..."`,

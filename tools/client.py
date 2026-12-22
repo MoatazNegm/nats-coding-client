@@ -66,6 +66,7 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo,
                         INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
 import client_dr  # noqa: E402  (1.4.0) a delegated standby master
+import client_chat  # noqa: E402  (1.8.0) free chat with the masters through the broker
 from client_records import slice_of, bar_add, barred_read  # noqa: E402  (coder 1.6) slices this client is barred from
 from qnx_common import RESULT_TTL  # noqa: E402
 
@@ -436,6 +437,8 @@ class Client:
                 out = self.take_task(loads(msg.data))
             elif what == "notice":
                 out = canon(self.take_notice(loads(msg.data)))
+            elif what == "chat":                              # (1.8.0) a master's words for this client
+                out = canon(self.take_chat(loads(msg.data)))
             elif what == "delegation":                        # (1.4.0) the primary names (or revokes) its standby
                 kept = client_dr.take(self.dir, self.master, loads(msg.data))
                 if kept:
@@ -588,6 +591,18 @@ class Client:
             self.log("task refused", r.code)
         return self.sealed("task_answer", {"re": nonce, "task_id": tid, "state": state, "place": place,
                                            "reason": reason}, task_id=tid if tid else "")
+
+    def take_chat(self, env):
+        """(1.8.0) A master's message (talk, ask, do): any master of the network, checked against its own key. Kept once
+        (chat-in.jsonl) and confirmed at once (the receipt); the client supervisor reads and answers it."""
+        pub, signer = client_dr.signer_of(self.dir, self.master, env)
+        d = open_env(env, pub, kind="cchat", cid=signer, guard=self.guard, signer=signer, check_seq=False)
+        if not isinstance(d, dict) or d.get("to") != self.cid:
+            raise Refused("not_for_me")
+        if client_chat.take_in(self.dir, signer, d, env.get("issued_at") or now()):
+            self.log("chat from master", signer, d.get("kind", "talk"), d["id"])
+        self.master_seen()
+        return {"ok": True, "got": True}
 
     def take_notice(self, env):
         pub, signer = client_dr.signer_of(self.dir, self.master, env)      # (1.4.0) the primary or its delegated standby
@@ -1063,8 +1078,30 @@ class Client:
                 await asyncio.sleep(0.5)
         return key not in self.st["outbox"]
 
+    async def send_chat(self, req):
+        """(1.8.0) ./app.sh chat send|answer: this client's message for the masters. A question names a slice this
+        client holds (checked here and again by the broker); an answer names the master's message."""
+        tid, re_id = str(req.get("task_id") or ""), str(req.get("re") or "")
+        m = client_chat.new_out(self.dir, req.get("text"), tid, re_id)
+        if tid and self.phase_of(tid)[0] == "unknown" and tid not in self.st["done"]:
+            raise Refused("not_your_slice", "this client does not hold %s" % tid)
+        if not self.nc or not self.nc.is_connected:
+            return {"ok": False, "rc": 3, "msg": "NOT SENT: no connection to the broker now; send it again"}
+        try:
+            res = loads((await self.nc.request(S.up(self.cid, "chat"), self.sealed(
+                "chat", {"type": "say", "id": m["id"], "text": m["text"], "re": re_id}, task_id=tid), timeout=6)).data)
+        except Exception as e:
+            return {"ok": False, "rc": 3, "msg": "NOT SENT: the broker did not answer (%s); send it again" % type(e).__name__}
+        if not res.get("ok"):
+            raise Refused(str(res.get("code") or "refused")[:40], "the broker refused it")
+        client_chat.sent(self.dir, m)
+        self.log("chat to the masters", m["id"], "on", tid or "-", "re", re_id or "-")
+        return {"ok": True, "msg": "sent to the masters through the broker: %s" % m["id"]}
+
     async def handle_request(self, req):
         kind, tid = req.get("kind"), str(req.get("task_id", ""))
+        if kind == "chat":                                               # (1.8.0) ./app.sh chat send|answer
+            return await self.send_chat(req)
         if not ID_RE.fullmatch(tid):
             raise Refused("bad_task_id")
         if kind == "progress":

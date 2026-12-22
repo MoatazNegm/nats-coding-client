@@ -530,15 +530,15 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.7.0" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.8.0" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.7.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.8.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.6.5 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.8.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):
@@ -639,6 +639,63 @@ def test_stages(d):
         os.environ["QNX_LADDER"] = old
 
 
+def test_chat(d):
+    """(1.8.0) free chat with the masters through the broker: any master's message is checked, kept once and confirmed;
+    an ask or do waits on the supervisor (wake chat:N) until answered or closed; a question names a slice held here."""
+    d = os.path.join(d, "chat")
+    os.makedirs(d, mode=0o700)
+    mkey, seq = q.Key(q.new_seed()[0]), q.SeqStore()
+    cl = make_client(d, mkey.pub)
+    sd, cid = cl.dir, cl.cid
+    import client_chat as cc
+    loop = asyncio.new_event_loop()
+    run = loop.run_until_complete
+    def msg(i, kind="ask", text="Which app version runs there?", key=mkey, to=None, signer="master"):
+        return q.seal(key, "cchat", {"to": to or cid, "type": "say", "id": i, "kind": kind, "text": text, "re": ""},
+                      seq, cid=signer)
+    o1 = cl.take_chat(msg("k-000000000001"))
+    o2 = cl.take_chat(msg("k-000000000001"))
+    o3 = cl.take_chat(msg("k-000000000002", kind="do", text="Update your app, then restart it."))
+    o4 = cl.take_chat(msg("k-000000000003", kind="talk", text="Thanks for the quick fix."))
+    ins = [x["id"] for x in cc.lines(os.path.join(sd, "chat-in.jsonl"), cc.IN_RE)]
+    step(o1 == o2 == o3 == o4 == {"ok": True, "got": True} and ins == ["k-000000000001", "k-000000000002", "k-000000000003"]
+         and stat.S_IMODE(os.stat(os.path.join(sd, "chat-in.jsonl")).st_mode) == 0o600 and
+         refused(lambda: cl.take_chat(msg("k-000000000004", key=q.Key(q.new_seed()[0]))), "bad_signature") and
+         refused(lambda: cl.take_chat(msg("k-000000000005", to="AAAAAAAAAAA2")), "not_for_me") and
+         refused(lambda: cl.take_chat(msg("k-000000000006", signer="m3")), "not_delegated"),
+         "(1.8.0) a master's message is checked against its key, kept once (mode 600) and confirmed; a forged one, one "
+         "for another client, or one of a master the broker never named is refused")
+    w = cr.wake(sd, begin=True)
+    step(cc.open_ids(sd) == ["k-000000000001", "k-000000000002"] and "chat:2" in w["why"],
+         "(1.8.0) an ask and a do wait on the supervisor (wake chat:2); a plain note does not")
+    cl.nc = FakeNC()
+    a1 = run(cl.handle_request({"kind": "chat", "task_id": "", "re": "k-000000000001", "text": "coder-1.8.0"}))
+    c1 = cc.close(sd, "k-000000000002")
+    tid = "s-a1b2c3d4-r1"
+    r_none = refused(lambda: run(cl.handle_request({"kind": "chat", "task_id": "", "re": "", "text": "Two decimals?"})),
+                     "no_slice")
+    r_not = refused(lambda: run(cl.handle_request({"kind": "chat", "task_id": tid, "re": "", "text": "Two decimals?"})),
+                    "not_your_slice")
+    cl.st["queue"].append(tid)
+    a2 = run(cl.handle_request({"kind": "chat", "task_id": tid, "re": "", "text": "Should the total keep two decimals?"}))
+    r_sec = refused(lambda: run(cl.handle_request({"kind": "chat", "task_id": tid, "re": "",
+                                                   "text": "token ghp_" + "a" * 36})), "secret_in_text")
+    ups = [(s_, e) for s_, e in cl.nc.sent if s_.endswith(".up.chat")]
+    step(a1.get("ok") and c1.get("ok") and a2.get("ok") and r_none and r_not and r_sec and len(ups) == 2 and
+         ups[0][1]["data"]["re"] == "k-000000000001" and ups[1][1]["task_id"] == tid and cc.open_ids(sd) == [] and
+         len(cc.lines(os.path.join(sd, "chat-out.jsonl"), cc.OUT_RE)) == 2,
+         "(1.8.0) an answer names the master's message; a question names a slice held here (no_slice, not_your_slice); "
+         "a secret is refused; an answer or a close ends the wait")
+    cl.nc = FakeNC(ok=False)
+    r_b = refused(lambda: run(cl.handle_request({"kind": "chat", "task_id": tid, "re": "", "text": "And the sign?"})),
+                  "bad_status")
+    cl.nc = FakeNC(fail=True)
+    a3 = run(cl.handle_request({"kind": "chat", "task_id": tid, "re": "", "text": "And the sign?"}))
+    step(r_b and a3.get("rc") == 3 and len(cc.lines(os.path.join(sd, "chat-out.jsonl"), cc.OUT_RE)) == 2,
+         "(1.8.0) the broker's refusal is passed back; no broker: not sent (exit 3, send it again); neither is kept as sent")
+    loop.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dir", required=True)
@@ -654,6 +711,7 @@ def main():
         test_app(d)
         test_wake(d)
         test_stages(d)
+        test_chat(d)
     except Exception as e:
         import traceback
         traceback.print_exc()

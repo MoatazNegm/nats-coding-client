@@ -17,6 +17,8 @@
 #                                  done:mMODEL:eEFFORT:kKTOKENS:sSECONDS); exit 0 acked, 2 refused, 3 not sent.
 #                                  `status` alone is still the service status
 #   notices [TASK_ID] [--last N]   (1.6) the master's notices this client accepted, decoded, one JSON line each
+#   chat send --task T --text X | answer --re K-ID --text X | close --re K-ID | list [--open] | clean
+#                                  (1.8.0) talk with the masters through the broker; a question names the slice it holds
 #   health                         (1.6) one JSON line: connected, registered, last_alive_ago_s, master_down, broker_down
 #   skill-update [--check|--reset] (1.6.1) take the newest client-supervisor skill folder from this repo's branch, ONLY that
 #                                  folder (never tools/; the app moves with app-update); --reset before
@@ -34,7 +36,7 @@ APP_ROLE=client
 APP_NAME=coder-client        # the coder client app (1.6.2); the role stays client for the broker
 APP_STATE="$QNX_STATE_DIR"
 APP_LOGS=("$QNX_STATE_DIR/client.log" "$QNX_STATE_DIR/client.out")
-APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT | status TASK_ID CODE | stage TASK_ID ... | next TASK_ID | notices [TASK_ID] [--last N] | health | skill-update [--check|--reset] | app-update | records seen|attempt|failure|exhausted|bar|done|event|query|usage|totals ..."
+APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT | status TASK_ID CODE | stage TASK_ID ... | next TASK_ID | notices [TASK_ID] [--last N] | chat send|answer|close|list|clean | health | skill-update [--check|--reset] | app-update | records seen|attempt|failure|exhausted|bar|done|event|query|usage|totals ..."
 role_running() { alive "$QNX_STATE_DIR/client.pid"; }
 role_set_up() { [ -d "$QNX_STATE_DIR" ] && [ -f "$QNX_KEY_FILE" ]; }     # the proof of the connection is the start itself
 . scripts/app-lib.sh
@@ -60,6 +62,9 @@ case "$1" in
   next)      # (1.7.0) TASK_ID: the next step of the work by the records and the ladder (coder, validator, hand_over, exhausted)
     [ -n "$2" ] || { echo "FAIL: next needs a task id"; exit 2; }
     exec "$PY" tools/client_records.py next --slice "$2" --state-dir "$QNX_STATE_DIR" ;;
+  chat)      # (1.8.0) talk with the masters through the broker: send --task T --text X | answer --re K-ID --text X |
+             # close --re K-ID | list [--open] | clean
+    shift; exec "$PY" tools/client_chat.py "$@" --state-dir "$QNX_STATE_DIR" ;;
   records)   # (1.6) the client supervisor's records, keyed by slice ID
     shift; exec "$PY" tools/client_records.py "$@" --state-dir "$QNX_STATE_DIR" ;;
   connect-test)   # one connection with the key file (default: this client's), then closed: says whether the broker accepts the key

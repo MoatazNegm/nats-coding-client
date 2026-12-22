@@ -412,7 +412,7 @@ def tasks_now(sd, t):
 
 def wake(sd, hdir=None, begin=False, t=None):
     """Is the client supervisor needed now? Codes only, never notice text: `handoff:N` (a new hand-over), `notices:N`
-    (new notices from the master, the routine alive left out), `helpers:N` (a helper ended, stalled or was never
+    (new notices from the master, the routine alive left out), `chat:N` (1.8.0: a master's ask or do waits), `helpers:N` (a helper ended, stalled or was never
     started), `health` (the broker or the master went down), `report` (a task in work and no pass for 25 minutes:
     the 30-minute p: status), `daily`. --begin (the first step of a pass) marks what is there now as seen."""
     t = t or int(time.time())
@@ -426,6 +426,13 @@ def wake(sd, hdir=None, begin=False, t=None):
     new_n = sum(max(0, k - int(seen_n.get(f, 0) or 0)) for f, k in nc.items())
     if new_n:
         why.append("notices:%d" % new_n)
+    try:                                                        # (1.8.0) a master's ask or do waits on this client
+        import client_chat
+        co = client_chat.open_ids(sd)
+    except Exception:
+        co = []
+    if co and co != (w.get("chat") or []):
+        why.append("chat:%d" % len(co))
     hm = helper_marks(hdir, time.time())
     nhm = [x for x in hm if x not in set(w.get("helpers") or [])]
     if nhm:
@@ -443,7 +450,7 @@ def wake(sd, hdir=None, begin=False, t=None):
     if t - int(w.get("daily", 0) or 0) >= WAKE_DAILY:
         why.append("daily")
     if begin:
-        w.update(handoffs=hand, notices=nc, helpers=hm, down=down, **{"pass": t})
+        w.update(handoffs=hand, notices=nc, helpers=hm, down=down, chat=co, **{"pass": t})
         if "daily" in why:
             w["daily"] = t
         write_json(os.path.join(sd, WAKE_FILE), w, mode=0o600)
