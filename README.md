@@ -467,6 +467,14 @@ Rule (skill section 0): anything the user would have to check goes first to an o
 fitting rules and fixes it; a tool fix is asked of the primary master; approvals stay the user's. A master's update
 request is done as soon as no work is in hand and answered with the installed version (the master chases until then).
 
+## Installed dependencies are never part of a result (1.12.1)
+
+A slice without a `.gitignore` whose runner ran `npm install` published `node_modules` in its result, and the master
+refused it (`patch_too_big`). The client now names `node_modules/`, `bower_components/`, `.pnpm-store/` and `.venv/`
+in the task repo's own `.git/info/exclude` (at the clone, and again before the result's `git add -A`). A folder of
+such a name that the slice's base commit already tracks stays fully part of the result. A runner that wants one file
+of such a folder in the result adds it on purpose: `git add -f FILE`.
+
 ## A network of masters (1.6.8, broker 1.6.0, master 1.8.0)
 
 - The client follows every master of the network: besides the primary (its key file) and the standby (a delegation

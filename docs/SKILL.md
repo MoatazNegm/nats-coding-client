@@ -395,6 +395,8 @@ The runner is the client's own program. `client.py` calls `CMD <task_dir>` with:
   result ...`) and lists them in `tasks/<task_id>/ignored-paths.txt`. A runner that wants such a file in the
   result adds it on purpose: `git add -f FILE` (in `QNX_REPO_DIR`). A file that is part of the slice is never
   ignored, whatever its name.
+- (1.12.1) Installed dependencies (`node_modules/`, `bower_components/`, `.pnpm-store/`, `.venv/`) that the base
+  commit does not track are never part of a result: the client names them in the task repo's `.git/info/exclude`.
 
 The runner writes `<task_dir>/result.json`: `{"outcome": "pass"|"fail"|"blocked"|"error", "steps": [{"n": 1,
 "r": "ok"}], "findings": [{"code": "wrong_total", "step": 3, "sev": 2}]}`. Every string is a short code

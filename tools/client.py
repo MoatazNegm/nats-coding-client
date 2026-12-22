@@ -82,6 +82,8 @@ import client_brokers as cb  # noqa: E402  (1.12.0) the list of brokers: every o
 CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4): replies as a pull request on the
                                              # master's temp repo, answers an offer only when free (ready only);
                                              # 1.6: the notices of the keep-the-channel-open rules, barred slices
+DEP_DIRS = ("node_modules", "bower_components", ".pnpm-store", ".venv")   # (1.12.1) installed dependencies: never in a result
+DEP_MARK = "# qnx-client: installed dependencies"
 # (coder 1.6) the master's notices of plan sections 5, 12 and 13. Each one carries only {to, type, task_id} and, for
 # some, one short code (code); `alive` names no task (task_id ""). They are recorded (notices/<task>.jsonl) for the
 # client supervisor, who acts on them: go, reject, answered, warn_loop are only recorded here.
@@ -1705,6 +1707,29 @@ class Client:
             raise Refused("git_failed", "git %s: %s" % (args[0], err.decode(errors="replace").strip()[-160:]))
         return out if binary else out.decode(errors="replace")
 
+    async def exclude_deps(self, repo, base):
+        """(1.12.1) Installed dependencies (DEP_DIRS) are never part of a result: they are named in the task repo's own
+        .git/info/exclude, so a slice without a .gitignore does not publish them (patch_too_big). A folder of such a
+        name that the base commit already tracks is named again with `!`: what the slice tracks is never excluded.
+        Returns those tracked folders."""
+        tracked = set()
+        for path in (await self.git(repo, "ls-tree", "-r", "-z", "--name-only", base)).split("\0"):
+            parts = path.split("/")
+            tracked.update("/".join(parts[:i + 1]) for i in range(len(parts) - 1) if parts[i] in DEP_DIRS)
+        excl = os.path.join(repo, ".git", "info", "exclude")
+        os.makedirs(os.path.dirname(excl), exist_ok=True)
+        try:
+            with open(excl, errors="surrogateescape") as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = ""
+        if DEP_MARK not in old:
+            add = [DEP_MARK] + [d + "/" for d in DEP_DIRS]
+            add += ["!/" + re.sub(r"([\\*?\[])", r"\\\1", d) + "/" for d in sorted(tracked)]
+            with open(excl, "a", errors="surrogateescape") as f:
+                f.write(("\n" if old and not old.endswith("\n") else "") + "\n".join(add) + "\n")
+        return tracked
+
     async def fetch_repo(self, tid, b):
         """Clone the temp repo the signed task names (a public repo of the master; no key, nothing to open) as
         tasks/<task>/repo, at exactly the commit the task names. The name must begin with one of this client's
@@ -1727,6 +1752,7 @@ class Client:
                 raise Refused("repo_base_mismatch", r.detail)
             if head != b["base"]:
                 raise Refused("repo_base_mismatch")
+            await self.exclude_deps(repo, b["base"])          # (1.12.1) also for the runner's own git add -A
         except BaseException:                                 # nothing of a repo that was not taken stays
             shutil.rmtree(repo, ignore_errors=True)
             raise
@@ -1830,9 +1856,18 @@ class Client:
         <state dir>/result-deny.txt); one hit -> nothing is published and the result carries the coded finding
         `secret_in_result` (or `link_in_result`). Returns the repo's name {url, ref, head} for the signed
         result, or None when nothing was changed. Only the name travels through the broker."""
+        tracked = await self.exclude_deps(repo, b["base"])
         await self.git(repo, "add", "-A")
         st = await self.git(repo, "status", "--porcelain", "--ignored", "-z", "--untracked-files=all")
         ignored = sorted(x[3:] for x in st.split("\0") if x.startswith("!! "))
+        def installed(path):      # inside a dependency folder that the base does not track (a trailing / = a folder)
+            parts = path.split("/")[:-1]
+            return any(d in DEP_DIRS and "/".join(parts[:i + 1]) not in tracked for i, d in enumerate(parts))
+        deps = [x for x in ignored if installed(x)]
+        if deps:
+            ignored = [x for x in ignored if not installed(x)]
+            self.log("result", tid, "installed dependencies left out of the result (%s): %d path(s)" % (
+                ", ".join(DEP_DIRS), len(deps)))
         if ignored:      # never silent: a file the slice's own .gitignore ignores is not part of the result
             self.log("result", tid, "WARNING: %d path(s) ignored by a .gitignore of the slice were NOT taken into the "
                      "result (a runner sends such a file on purpose with: git add -f FILE):" % len(ignored),
