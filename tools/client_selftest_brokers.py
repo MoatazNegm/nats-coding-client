@@ -119,8 +119,16 @@ def test_list(d):
          "out and named, never used; JSON of another shape is refused (the last good copy stays)")
     many = ["tls://n%d.example:4222" % i for i in range(12)]
     step(cb.effective(KEYURL, []) == [KEYURL] and cb.effective(KEYURL, [B2, KEYURL, B2, "x"]) == [KEYURL, B2] and
-         len(cb.effective(KEYURL, many)) == cb.MAX_BROKERS == 9 and cb.effective(KEYURL, many)[0] == KEYURL,
-         "the brokers in use: the key file's always first (and alone with an empty list), no repeat, at most 9 in all")
+         len(cb.effective(KEYURL, many)) == cb.MAX_BROKERS == 9 and cb.effective(KEYURL, many)[0] == KEYURL and
+         cb.split(KEYURL, many)[1] == many[8:] and cb.LIST_MAX == 8 and cb.split(KEYURL, many[:8])[1] == [],
+         "the brokers in use: the key file's always first (and alone with an empty list), no repeat, at most 9 in all; "
+         "the entries over the bound are named (left out); a repo list of 8 (the most add allows) loses none")
+    spelled = ["tls://LOCALHOST:4222", "tls://localhost.:4222", "tls://Localhost:04222", "tls://B2.Test:4222", "tls://b2.test.:4222"]
+    step(cb.effective(KEYURL, spelled) == [KEYURL, B2] and cb.parse_list(json.dumps({"brokers": spelled}))[0] ==
+         [KEYURL, B2] and cb.norm_url("tls://A.Example.:0443") == "tls://a.example:443" and
+         cb.parse_list("tls://B3.TEST:4222\ntls://b3.test.:4222\n") == ([B3], []),
+         "(fix F4) one broker written two ways (case, a trailing dot, a leading zero in the port) is ONE entry: the host "
+         "is put in lower case without a trailing dot before repeats are removed")
     cfg = cb.config({})
     off = cb.config({"QNX_BROKER_LIST_REPO": "", "QNX_BROKER_LIST_EVERY": "1"})
     step((cfg["repo"], cfg["path"], cfg["ref"], cfg["every"], cfg["api"]) ==
@@ -212,6 +220,9 @@ def test_github(d):
         rc2, a2 = app("add", B3)
         rc3, a3 = app("add", "tls://bad host:1")
         rc4, a4 = app("remove", "tls://nothere.test:1")
+        rc4b, a4b = app("add", "tls://B3.TEST.:4222")
+        step((rc4b, a4b.get("code")) == (2, "duplicate"), "(fix F4) brokers add of a listed broker in another spelling "
+                                                          "(case, trailing dot): refused duplicate")
         step(rc1 == 0 and a1["brokers"] == [B2, B3] and gh.text == "# brokers of the lab\ntls://b2.test:4222\n" + B3 + "\n"
              and gh.commits == ["brokers: add " + B3] and cb.working_urls(sd) == [B2, B3] and
              (rc2, a2.get("code")) == (2, "duplicate") and (rc3, a3.get("code")) == (2, "bad_url") and
@@ -219,23 +230,31 @@ def test_github(d):
              "./app.sh brokers add: one commit 'brokers: add URL' with the file's sha (its form and comment kept), the "
              "working copy renewed; a duplicate, a bad address or removing one not listed is refused (exit 2)")
         gh.meddle = lambda text: text + "tls://other.test:4222\n"       # another supervisor adds one meanwhile
-        rc5, a5 = app("remove", B2)
+        rc5, a5 = app("remove", "tls://B2.Test:4222")              # (fix F4) any spelling of it
         step(rc5 == 0 and a5["brokers"] == [B3, "tls://other.test:4222"] and a5["tries"] == 2 and
              "tls://other.test:4222" in gh.text and B2 not in gh.text and gh.commits[-1] == "brokers: remove " + B2,
              "./app.sh brokers remove after another's change: the conflict (409) is read again and retried; the other "
              "entry is NOT lost")
-        gh.text = json.dumps({"brokers": ["tls://n%d.test:4222" % i for i in range(9)]})
+        gh.text = json.dumps({"brokers": ["tls://n%d.test:4222" % i for i in range(8)]})
         rc6, a6 = app("add", B2)
         rc7, a7 = app("refresh")
         rc8, a8 = app("list")
-        step((rc6, a6.get("code")) == (2, "list_full") and rc7 == 0 and a7["changed"] and len(a7["brokers"]) == 9 and
-             rc8 == 0 and len(a8["repo"]["brokers"]) == 9 and a8["working"]["brokers"] == a8["repo"]["brokers"] and
-             a8["in_use"][0] == KEYURL and len(a8["in_use"]) == 9 and tok not in json.dumps([a1, a5, a7, a8]),
-             "the list is bounded (9: add refused list_full); refresh re-reads at once; list shows the working copy, the "
-             "repo copy and the brokers in use (key file's first, 9 at most); the token is never shown")
+        step((rc6, a6.get("code")) == (2, "list_full") and rc7 == 0 and a7["changed"] and len(a7["brokers"]) == 8 and
+             rc8 == 0 and len(a8["repo"]["brokers"]) == 8 and a8["working"]["brokers"] == a8["repo"]["brokers"] and
+             a8["in_use"][0] == KEYURL and len(a8["in_use"]) == 9 and "left_out" not in a8 and
+             tok not in json.dumps([a1, a5, a7, a8]),
+             "the list is bounded (the repo holds 8: add refused list_full; with the key file's broker 9 in use, none "
+             "dropped); refresh re-reads at once; list shows the working copy, the repo copy and the brokers in use (key "
+             "file's first); the token is never shown")
+        gh.text = json.dumps({"brokers": ["tls://n%d.test:4222" % i for i in range(10)]})   # edited by hand: 10
+        rc7b, a7b = app("refresh")
+        rc8b, a8b = app("list")
+        step(rc7b == 0 and rc8b == 0 and len(a8b["in_use"]) == 9 and
+             a8b.get("left_out") == ["tls://n8.test:4222", "tls://n9.test:4222"],
+             "(fix) a list edited by hand over the bound: 9 in use (the key file's first), the entries left out are named")
         gh.close()
         rc9, a9 = app("refresh")
-        step(rc9 == 3 and a9.get("code") == "unreachable" and len(cb.working_urls(sd)) == 9,
+        step(rc9 == 3 and a9.get("code") == "unreachable" and len(cb.working_urls(sd)) == 10,
              "./app.sh brokers refresh with GitHub away: exit 3 (not done), the working copy kept")
     finally:
         try:
@@ -404,6 +423,117 @@ def test_routing(d):
     asyncio.set_event_loop(None)
 
 
+class FakeMsg:
+    def __init__(self, subject, data):
+        self.subject, self.data, self.reply, self.answer = subject, data, "_INBOX.r", None
+    async def respond(self, b):
+        self.answer = q.loads(b)
+
+
+def test_fixes(d):
+    """(1.12.0 fixes) The one check of 'every broker refuses this key' on both paths; one broker written two ways;
+    a grant that is not for the offer in hand."""
+    d = os.path.join(d, "fixes")
+    os.makedirs(d, mode=0o700)
+    mkey = q.Key(q.new_seed()[0])
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    run = loop.run_until_complete
+    try:
+        # finding 4: a grant that is not for the offer in hand
+        cl = three_fakes(os.path.join(d, "g") if os.makedirs(os.path.join(d, "g")) is None else d, mkey.pub)
+        cl.take_offer({"q": "g1", "task_id": "s-ffff0001-r1", "window": 2}, KEYURL)
+        mine = cl.take_grant({"q": "g1", "task_id": "s-ffff0001-r1", "by": "ready"}, KEYURL) == {"ok": True}
+        late = refused(lambda: cl.take_grant({"q": "g2", "task_id": "s-ffff0002-r1", "by": "ready"}, B2), "not_ready")
+        sameq = refused(lambda: cl.take_grant({"q": "g1", "task_id": "s-ffff0001-r1", "by": "ready"}, B2), "not_ready")
+        kept = cl.offer["q"] == "g1" and cl.offer["broker"] == KEYURL and cl.offer["granted"]
+        m = FakeMsg("qnx.c.%s.down.grant" % cl.cid, q.canon({"q": "g9", "task_id": "s-ffff0009-r1", "by": "ready"}))
+        run(cl.on_down(m, B3))
+        cl.offer, cl.st["running"] = None, "s-ffff0001-r1"
+        busy = refused(lambda: cl.take_grant({"q": "g3", "task_id": "s-ffff0003-r1", "by": "ready"}, B3), "not_ready")
+        cl.a.ready_only = 0
+        rr = cl.take_grant({"q": "g4", "task_id": "s-ffff0004-r1", "by": "round_robin"}, B2) == {"ok": True}
+        cl.a.ready_only = 1
+        cl.offer, cl.st["running"] = None, None
+        free = cl.take_grant({"q": "g5", "task_id": "s-ffff0005-r1", "by": "ready"}, B3) == {"ok": True}
+        step(mine and late and sameq and kept and m.answer == {"ok": False, "code": "not_ready"} and busy and rr and free
+             and "refused: not for the offer in hand" in open(cl.p("client.log")).read(),
+             "(fix 4) several brokers: a grant that is not for the offer in hand (another q, or the same q of another "
+             "broker) is refused (the dispatcher hears ok false) while an offer is in hand or a task runs; the offer in "
+             "hand stays; a round-robin grant with QNX_READY_ONLY=0 and a grant to a free client are taken")
+        one = t16.make_client(os.path.join(d, "o") if os.makedirs(os.path.join(d, "o")) is None else d, mkey.pub)
+        one.nc = t16.FakeNC()
+        one.st["running"] = "s-ffff0001-r1"
+        one.offer = {"q": "x1", "task_id": "s-ffff0006-r1", "until": time.time() + 30, "granted": False, "broker": KEYURL}
+        g1 = one.take_grant({"q": "x2", "task_id": "s-ffff0007-r1", "by": "ready"}, KEYURL)
+        step(g1 == {"ok": True} and one.offer["q"] == "x2",
+             "(fix 4) one broker alone: every grant is taken, as before (1.11 took it too)")
+        # finding 1: every broker refuses this key: ONE check for the error callback and the re-open path
+        cl = three_fakes(os.path.join(d, "r") if os.makedirs(os.path.join(d, "r")) is None else d, mkey.pub)
+        cl.stop = asyncio.Event()
+        r1 = cl.key_refused(cl.sessions[B2])
+        alive = not cl.stop.is_set() and cl.info["refused"] == ""
+        cl.sessions[B3].dup_of = KEYURL                       # parked as the same broker: it does not count
+        r2 = cl.key_refused(cl.sessions[KEYURL])
+        step(r1 is False and alive and r2 is True and cl.stop.is_set() and cl.info["refused"] == "key_refused",
+             "(fix 1) one broker of three refuses the key: only it is said to; when every broker (an entry parked as the "
+             "same broker as another left aside) refuses it the client stops (key_refused)")
+        real_first = c.RETRY_FIRST
+        c.RETRY_FIRST = 0.05
+        try:
+            for n in (1, 3):
+                cl = three_fakes(os.path.join(d, "s%d" % n) if os.makedirs(os.path.join(d, "s%d" % n)) is None else d, mkey.pub)
+                if n == 1:
+                    cl.want, cl.sessions = [KEYURL], {KEYURL: cl.sessions[KEYURL]}
+                cl.stop = asyncio.Event()
+                opens = []
+                async def refusing(s, opens=opens):           # the broker answers every new connection: refused
+                    opens.append(s.url)
+                    s.error = "nats: 'Authorization Violation'"
+                    s.auth_errors += 1
+                    return False
+                cl.open_session = refusing
+                for s in cl.ordered():
+                    s.nc = None                              # the NATS client gave up its own tries: the session opens anew
+                async def go():
+                    ts = [asyncio.ensure_future(cl.session_loop(s)) for s in cl.ordered()]
+                    try:
+                        await asyncio.wait_for(cl.stop.wait(), 8)
+                    except asyncio.TimeoutError:
+                        pass
+                    for t in ts:
+                        t.cancel()
+                    await asyncio.gather(*ts, return_exceptions=True)
+                run(go())
+                lg = open(cl.p("client.log")).read()
+                step(cl.stop.is_set() and cl.info["refused"] == "key_refused" and len(opens) >= 3 * n and
+                     (n == 1 or "every broker of the list refuses this key" in lg),
+                     "(fix 1) %s: the key refused when the session opens the connection again (after the NATS client's "
+                     "own tries) stops the client (key_refused, exit 4), as one broker alone always did" % (
+                         "one broker alone" if n == 1 else "three brokers, all refusing"))
+        finally:
+            c.RETRY_FIRST = real_first
+        # finding 2: one broker under two names (an IP for its name, an alias): the same server id
+        cl = three_fakes(os.path.join(d, "u") if os.makedirs(os.path.join(d, "u")) is None else d, mkey.pub)
+        s0, s2 = cl.sessions[KEYURL], cl.sessions[B2]
+        s0.server_id = "NSRV1"
+        tw = cl.twin_of(s2, "NSRV1")
+        cl.park_dup(s2, tw)
+        cl.park_dup(s2, tw)
+        cl.st["done"]["t-dupl000001"] = {"at": q.now(), "outcome": "pass", "task_expires_at": q.now() + 600, "broker": B2}
+        cl.sync_info()
+        stj = q.read_json(cl.p("status.json"))
+        lg = open(cl.p("client.log")).read()
+        step(tw is s0 and cl.twin_of(s2, "NSRV2") is None and cl.twin_of(s0, "NSRV1") is None and s2.dup_of == KEYURL and
+             cl.route("t-dupl000001") is s0 and stj["brokers"][B2]["error"].startswith("same broker as " + KEYURL) and
+             lg.count("is the same broker as") == 1 and c.server_id_of(type("N", (), {"_server_info": {"server_id": "X"}})()) == "X",
+             "(fix F4) a list entry whose connection reaches the same NATS server (server id) as another is parked: not "
+             "connected twice, said once in the log and in status.json; a task of it goes through the live connection")
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
+
+
 def test_one_broker(d):
     """G: one broker alone behaves as before: the key file's broker, the old setter of one connection, the old log."""
     d = os.path.join(d, "one")
@@ -417,7 +547,48 @@ def test_one_broker(d):
 
 
 # ---------- Part B: three local brokers ----------
-PORTS, HPORTS, HOSTILE = (14221, 14222, 14223), (18221, 18222, 18223), 14229
+PORTS, HPORTS, HOSTILE, RELAY = (14221, 14222, 14223), (18221, 18222, 18223), 14229, 14230
+
+
+class Relay:
+    """A plain TCP relay to a broker (TLS passes through it untouched): down() closes every connection and turns new
+    ones away, so the client cannot reach the broker while the broker itself (and the master's link to it) runs on."""
+    def __init__(self, port, target):
+        self.port, self.target, self.up, self.ws, self.srv = port, target, True, [], None
+    async def start(self):
+        self.srv = await asyncio.start_server(self.handle, "127.0.0.1", self.port)
+    async def handle(self, r, w):
+        if not self.up:
+            w.close()
+            return
+        try:
+            ur, uw = await asyncio.open_connection("127.0.0.1", self.target)
+        except OSError:
+            w.close()
+            return
+        self.ws += [w, uw]
+        async def pipe(a, b):
+            try:
+                while True:
+                    data = await a.read(65536)
+                    if not data:
+                        break
+                    b.write(data)
+                    await b.drain()
+            except Exception:
+                pass
+            finally:
+                b.close()
+        await asyncio.gather(pipe(r, uw), pipe(ur, w))
+    def down(self):
+        self.up = False
+        for w in self.ws:
+            w.close()
+        self.ws = []
+    def close(self):
+        self.down()
+        if self.srv:
+            self.srv.close()
 
 
 def sh(*a, **kw):
@@ -541,6 +712,140 @@ async def flow(d, server_bin, btools):
     async def resend(i):
         await q.request_json(m[i], q.S.ACK, q.seal(mkey, "ack", {"upto": 0, "epoch": "", "resend": True}, mseq,
                                                  cid="master"), timeout=6)
+    ver, other = [1, 1, 1], q.Key(q.new_seed()[0]).pub
+    async def keys(i, with_client):
+        """The master's key list on broker i, this client's key in it or not."""
+        ver[i] += 1
+        ks = [{"public_key": other, "role": "client", "serves": ""}] + \
+             ([{"public_key": ckey.pub, "role": "client", "serves": ""}] if with_client else [])
+        r = await q.request_json(m[i], q.S.KEYS_SET, q.seal(mkey, "keys", {"version": ver[i], "terms_sha256": "", "keys": ks},
+                                                           mseq, cid="master"), timeout=8)
+        return r.get("applied") == ver[i]
+    def start(sdx, key_file=None, **extra):
+        """A client of this key with its own state directory, no list repo (a local working copy or none)."""
+        o = open(sdx + ".out", "w")
+        p = subprocess.Popen([py, os.path.join(HERE, "client.py"), "run", "--key-file", key_file or kf, "--state-dir", sdx, "--caps",
+                              "api", "--runner", "%s %s" % (py, runner), "--announce-interval", "3", "--offer-hold", "1",
+                              "--task-timeout", "120", "--fixer", "off", "--session-wait", "5"], stdout=o, stderr=o,
+                             env=dict(os.environ, QNX_BROKER_LIST_REPO="", **extra))
+        return p, o
+    def end(p, o):
+        if p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+            try:
+                p.wait(20)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        o.close()
+    def stat_of(sdx):
+        try:
+            return q.read_json(os.path.join(sdx, "status.json")) or {}
+        except (OSError, ValueError):
+            return {}
+    def text(p):
+        try:
+            return open(p).read()
+        except OSError:
+            return ""
+    async def fixes():
+        """(1.12.0 fixes) on the real brokers: one broker written two ways; the key refused when the connection is opened
+        again (one broker alone, as before); one broker refusing while the others accept, then all."""
+        # F4: the key file names localhost:P0; the list names 127.0.0.1:P0 (the certificate names both) and LOCALHOST:P0
+        sd2 = os.path.join(d, "client-dup")
+        os.makedirs(sd2, mode=0o700)
+        alias = "tls://127.0.0.1:%d" % PORTS[0]
+        cb.working_write(sd2, [alias, "tls://LOCALHOST:%d" % PORTS[0]], "local")
+        n0 = len(ev(0, "client.duplicate", cid=cid))
+        p2, o2 = start(sd2)
+        try:
+            up2 = await wait(lambda: stat_of(sd2).get("registered") is True, 30)
+            await asyncio.sleep(10)
+            n1 = len(ev(0, "client.duplicate", cid=cid))
+            await put(0, "s-f0000001-r1")
+            okF = await wait(lambda: ev(0, "task.assigned", task_id="s-f0000001-r1", cid=cid), 20)
+            open(os.path.join(sd2, "release-s-f0000001-r1"), "w").close()
+            okFr = await wait(lambda: ev(0, "result", task_id="s-f0000001-r1"), 20)
+            await asyncio.sleep(8)
+            n2 = len(ev(0, "client.duplicate", cid=cid))
+            bs = stat_of(sd2).get("brokers") or {}
+            lg2 = text(os.path.join(sd2, "client.log"))
+            same = [u for u, v in bs.items() if "same broker as" in (v.get("error") or "")]
+            step(up2 and okF and okFr and n2 == n1 and n1 - n0 <= 4 and set(bs) == {url[0], alias} and len(same) == 1 and
+                 lg2.count("disconnected from the broker") <= 2 and p2.poll() is None,
+                 "(fix F4) one broker written three ways (key file localhost, list 127.0.0.1 and LOCALHOST): LOCALHOST is "
+                 "the same entry; 127.0.0.1 reaches the same server id and is parked (%s); client.duplicate events %d "
+                 "at the start, %d after that (0 wanted); a task and its result go through; no loop of connections" % (
+                     same, n1 - n0, n2 - n1))
+        finally:
+            end(p2, o2)
+        # G: one broker alone, its key removed while connected: the client stops with exit 4 (the error callback)
+        sd3 = os.path.join(d, "client-refused1")
+        os.makedirs(sd3, mode=0o700)
+        p3, o3 = start(sd3)
+        try:
+            up3 = await wait(lambda: stat_of(sd3).get("registered") is True, 30)
+            k3 = await keys(0, False)
+            gone3 = await wait(lambda: p3.poll() is not None, 90)
+            step(up3 and k3 and gone3 and p3.returncode == 4 and stat_of(sd3).get("refused") == "key_refused" and
+                 "the broker refuses this key" in text(sd3 + ".out"),
+                 "(G) one broker alone, its key removed while connected: the client stops, exit %s, refused=%r, as "
+                 "before" % (p3.returncode, stat_of(sd3).get("refused")))
+        finally:
+            end(p3, o3)
+        # G / fix 1 (the reviewer's run C3): one broker alone, out of reach longer than the NATS client's own tries
+        # (lowered to 2 here; 60 in use), its key removed meanwhile: the key is refused only when the session opens the
+        # connection again, and the client must stop with exit 4 as one broker always did (1.12.0 retried for ever)
+        sd5 = os.path.join(d, "client-reopen1")
+        os.makedirs(sd5, mode=0o700)
+        rk = os.path.join(d, "relay-key.json")
+        kb = json.load(open(kf))
+        kb["broker_url"] = "tls://localhost:%d" % RELAY
+        with open(os.open(rk, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            json.dump(kb, f)
+        relay = Relay(RELAY, PORTS[0])
+        await relay.start()
+        k6 = await keys(0, True)
+        p5, o5 = start(sd5, rk, QNX_TEST_RECONNECT_TRIES="2")
+        try:
+            lg5 = lambda: text(os.path.join(sd5, "client.log"))
+            up5 = await wait(lambda: stat_of(sd5).get("registered") is True, 30)
+            relay.down()
+            closed5 = await wait(lambda: "connection closed: tried again" in lg5(), 40)   # 1.12: the session's own back-off
+            k7 = await keys(0, False)                       # removed while the client cannot reach the broker
+            relay.up = True
+            gone5 = await wait(lambda: p5.poll() is not None, 120)
+            reopen = closed5 or not hasattr(c, "BrokerSession")   # (1.11 has no sessions: it retries for ever itself)
+            step(k6 and up5 and k7 and gone5 and p5.returncode == 4 and stat_of(sd5).get("refused") == "key_refused" and
+                 "the broker refuses this key" in text(sd5 + ".out") and reopen,
+                 "(fix 1, G) one broker alone out of reach longer than the NATS client's tries, its key removed meanwhile: "
+                 "refused when the connection is opened again, the client stops, exit %s, refused=%r, as before%s" % (
+                     p5.returncode, stat_of(sd5).get("refused"), " (via the re-open)" if closed5 else ""))
+        finally:
+            end(p5, o5)
+            relay.close()
+        # one broker refuses the key while two accept; then the two drop it too (refused on the re-open)
+        sd4 = os.path.join(d, "client-refused3")
+        os.makedirs(sd4, mode=0o700)
+        k4 = await keys(0, True) and await keys(1, False)   # (broker 0 lost the key in the step before)
+        cb.working_write(sd4, [url[1], url[2]], "local")
+        p4, o4 = start(sd4, QNX_TEST_RECONNECT_TRIES="2")
+        try:
+            b1 = lambda: (stat_of(sd4).get("brokers") or {}).get(url[1]) or {}
+            up4 = await wait(lambda: all(((stat_of(sd4).get("brokers") or {}).get(u) or {}).get("registered") for u in
+                                         (url[0], url[2])) and "uthorization" in (b1().get("error") or ""), 40)
+            await asyncio.sleep(8)
+            st4 = stat_of(sd4)
+            step(k4 and up4 and p4.poll() is None and not st4.get("refused") and b1().get("connected") is False,
+                 "one broker refuses the key while two accept: the client runs on the two, names the refusing one "
+                 "(error %r), refused=%r" % (b1().get("error"), st4.get("refused")))
+            k5 = await keys(0, False) and await keys(2, False)
+            gone4 = await wait(lambda: p4.poll() is not None, 120)
+            step(k5 and gone4 and p4.returncode == 4 and stat_of(sd4).get("refused") == "key_refused" and
+                 "every broker of the list refuses this key" in text(os.path.join(sd4, "client.log")),
+                 "(fix 1) then the two drop the key too (refused when their connections are opened again): every broker "
+                 "refuses it, the client stops, exit %s" % p4.returncode)
+        finally:
+            end(p4, o4)
     try:
         ok = await wait(lambda: all(reg(u) for u in url), 40)
         h = json.loads(sh(py, os.path.join(HERE, "client.py"), "health", "--state-dir", sd).stdout or "{}")
@@ -681,9 +986,10 @@ async def flow(d, server_bin, btools):
             okEr = await wait(lambda: ev(0, "result", task_id="s-e0000001-r1"), 20)
             h1 = json.loads(sh(py, os.path.join(HERE, "client.py"), "health", "--state-dir", sd1).stdout or "{}")
             lg1 = open(os.path.join(sd1, "client.log")).read()
-            step(ok1 and okE and okEr and h1.get("registered") is True and "brokers" not in h1 and "(broker " not in lg1
-                 and "client up: connected to localhost:%d as" % PORTS[0] in lg1 and set(st1().get("brokers") or {}) == {url[0]}
-                 and not cb.working_read(sd1),
+            # observable as on 1.11 (no field of 1.12 is asked): registered, the task and its result, health, the log
+            step(ok1 and okE and okEr and h1.get("registered") is True and h1.get("broker_down") is False and
+                 "brokers" not in h1 and "(broker " not in lg1 and "client up: connected to localhost:%d as" % PORTS[0] in lg1
+                 and st1().get("connected") is True and not cb.working_read(sd1),
                  "one broker alone (an empty list, no repo): the key file's broker only, the task and its result through "
                  "it; health and the log lines as before")
         except Exception as e:
@@ -695,6 +1001,12 @@ async def flow(d, server_bin, btools):
             except subprocess.TimeoutExpired:
                 cp1.kill()
             out1.close()
+        try:
+            await fixes()
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            step(False, "the fixes on real brokers: %s %s" % (type(e).__name__, str(e)[:160]))
         hsrv.close()
         for nc in m:
             try:
@@ -724,7 +1036,7 @@ def main():
     os.makedirs(d, mode=0o700)
     try:
         if a.part in ("a", "all"):
-            for t in (test_list, test_github, test_routing, test_one_broker):
+            for t in (test_list, test_github, test_routing, test_fixes, test_one_broker):
                 t(os.path.join(d, t.__name__) if os.makedirs(os.path.join(d, t.__name__)) is None else d)
         if a.part in ("b", "all"):
             if a.server_bin and a.broker_tools:
