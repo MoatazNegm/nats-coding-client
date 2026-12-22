@@ -5,7 +5,8 @@ Independent brokers: each broker of the list is a complete broker with its own d
 them. The client holds one connection to EVERY broker of the list and listens on all of them (client.py). The list:
   - the working copy: <state dir>/brokers.json {"brokers": ["tls://HOST:PORT", ...], "source": ..., ...}. The key file's
     broker_url is always used FIRST and is the fallback when the list is empty or unreadable; at most MAX_BROKERS (9)
-    brokers are used in all (the key file's one included).
+    brokers are used in all (the key file's one included; the repo's list holds at most 8, LIST_MAX). An address is
+    taken in one spelling (host in lower case, no trailing dot: norm_url), so one broker written two ways is one.
   - its source: a file in a PRIVATE GitHub repo, read through the GitHub contents API with the GitHub token this node
     already has (QNX_GIT_TOKEN_FILE; QNX_BROKER_LIST_TOKEN_FILE names another, read-only one). Settings: QNX_BROKER_LIST_REPO
     (owner/name, default MoatazNegm/qnx-broker-list; empty: no repo, the working copy is used as it is),
@@ -24,7 +25,7 @@ the key file pins (and the name in it), and nothing is sent before the TLS hands
   remove tls://HOST:PORT    take a broker out of the repo's list (the same way)
   refresh                   read the repo's list now and renew the working copy (the running client follows within
                             a few seconds: it opens the new connections and closes the removed ones)
-Exit codes: 0 done, 2 refused (a bad address, a duplicate, not listed, the list is full), 3 not done (GitHub not
+Exit codes: 0 done, 2 refused (a bad address, a duplicate, not listed, the list is full: 8 entries), 3 not done (GitHub not
 reached or the token refused: nothing changed; try again). The token is never printed, logged or put in a URL."""
 import argparse, base64, json, os, re, stat, sys, time, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +33,8 @@ from qnx_common import Locked, Refused, now, read_json, write_json   # noqa: E40
 
 BROKER_URL_RE = re.compile(r"^tls://[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$")
 MAX_BROKERS = 9                                  # brokers used in all, the key file's one included
+LIST_MAX = MAX_BROKERS - 1                       # (1.12.0 fix) entries the repo's list may hold (`brokers add`): with the
+                                                 # key file's broker 9 in all, so effective() never drops one it took
 LIST_FILE = "brokers.json"
 DEFAULT_REPO, DEFAULT_PATH, DEFAULT_REF, DEFAULT_EVERY, EVERY_MIN = "MoatazNegm/qnx-broker-list", "brokers.json", "main", 300, 5
 DEFAULT_API = "https://api.github.com"
@@ -40,6 +43,24 @@ PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_][A-Za-z0-9
 REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 TEXT_MAX = 64 * 1024                             # the largest list file taken
 TRIES = 5                                        # add / remove: tries on a conflict (another change came first)
+
+
+def norm_url(u):
+    """(1.12.0 fix, F4) One spelling for one address: tls://HOST:PORT with HOST in lower case and without a trailing dot,
+    PORT without leading zeros (tls://LOCALHOST.:04222 -> tls://localhost:4222). Names and certificates are not case
+    sensitive, so this connects to the same broker; anything else (not a str, no tls://) comes back as it is."""
+    if not isinstance(u, str):
+        return u
+    s = u.strip()
+    if s[:6].lower() != "tls://" or ":" not in s[6:]:
+        return u
+    host, port = s[6:].rsplit(":", 1)
+    host = host.lower()
+    if host.endswith(".") and not host.endswith(".."):
+        host = host[:-1]
+    if port.isdigit() and 0 < len(port) <= 6:
+        port = str(int(port))
+    return "tls://%s:%s" % (host, port)
 
 
 def valid_url(u):
@@ -69,21 +90,31 @@ def parse_list(text):
         items = [x for x in items if x and not x.startswith("#")]
     out, bad = [], []
     for x in items:
-        if valid_url(x):
-            if x not in out:
-                out.append(x)
+        n = norm_url(x)                              # (1.12.0 fix) one spelling: a repeat in another case is no new one
+        if valid_url(n):
+            if n not in out:
+                out.append(n)
         else:
             bad.append(str(x)[:80])
     return out, bad
 
 
-def effective(key_url, urls):
-    """The brokers used, in order: the key file's first, then the list's (no repeat), at most MAX_BROKERS in all."""
-    out = [key_url]
+def split(key_url, urls):
+    """(used, left out): the brokers used, in order, the key file's first, then the list's (each address in one
+    spelling, norm_url; no repeat, the key file's broker in another spelling is a repeat), at most MAX_BROKERS in all;
+    and the valid entries left out by that bound (the client logs them; `brokers list` names them)."""
+    out, seen, left = [key_url], {norm_url(key_url)}, []
     for u in urls or []:
-        if valid_url(u) and u not in out:
-            out.append(u)
-    return out[:MAX_BROKERS]
+        n = norm_url(u)
+        if valid_url(n) and n not in seen:
+            seen.add(n)
+            (out if len(out) < MAX_BROKERS else left).append(n)
+    return out, left
+
+
+def effective(key_url, urls):
+    """The brokers used, in order (split): the key file's first, then the list's, at most MAX_BROKERS in all."""
+    return split(key_url, urls)[0]
 
 
 # ---------- the working copy (<state dir>/brokers.json) ----------
@@ -100,7 +131,7 @@ def working_read(sd):
 
 def working_urls(sd):
     w = working_read(sd)
-    return [u for u in w["brokers"] if valid_url(u)] if w else []
+    return [n for n in (norm_url(u) for u in w["brokers"]) if valid_url(n)] if w else []
 
 
 def working_write(sd, urls, source, sha="", checked_at=None):
@@ -253,7 +284,7 @@ def edited(text, url, add):
     if s[:1] in ("{", "["):
         o = json.loads(s)
         items = o["brokers"] if isinstance(o, dict) else o
-        items = items + [url] if add else [x for x in items if x != url]
+        items = items + [url] if add else [x for x in items if norm_url(x) != url]
         if isinstance(o, dict):
             o["brokers"] = items
         else:
@@ -262,13 +293,16 @@ def edited(text, url, add):
     lines = text.splitlines()
     if add:
         return "\n".join(lines + [url]) + "\n"
-    return "\n".join(x for x in lines if x.strip() != url) + "\n"
+    return "\n".join(x for x in lines if norm_url(x.strip()) != url) + "\n"
 
 
 def change(cfg, url, add, sd=None):
     """add / remove one broker in the repo's list (contents API PUT with the file's sha: a change made meanwhile by
     someone else gives a conflict, and then the file is read again and the change made again on it, so no other
-    entry is lost). Returns the new list; renews the working copy when sd is given."""
+    entry is lost). Returns the new list; renews the working copy when sd is given. (1.12.0 fix) The address is taken
+    in one spelling (norm_url): tls://B2.example.:4222 is a duplicate of tls://b2.example:4222, and removes it. The
+    repo's list holds at most LIST_MAX (8) entries: with the key file's broker, MAX_BROKERS (9) in all."""
+    url = norm_url(url)
     if not valid_url(url):
         raise Refused("bad_url", "a broker address is tls://HOST:PORT (HOST letters, digits, dots, dashes)")
     check_config(cfg)
@@ -278,8 +312,9 @@ def change(cfg, url, add, sd=None):
             raise Refused("duplicate", "%s is in the list already" % url)
         if not add and url not in got["brokers"]:
             raise Refused("not_listed", "%s is not in the list" % url)
-        if add and len(got["brokers"]) >= MAX_BROKERS:
-            raise Refused("list_full", "the list holds %d brokers already (at most %d)" % (len(got["brokers"]), MAX_BROKERS))
+        if add and len(got["brokers"]) >= LIST_MAX:
+            raise Refused("list_full", "the list holds %d brokers already (at most %d, the key file's broker makes %d)" % (
+                len(got["brokers"]), LIST_MAX, MAX_BROKERS))
         try:
             text = edited(got["text"], url, add)
         except (ValueError, KeyError, TypeError):
@@ -348,7 +383,9 @@ def main(argv=None):
             except Refused as r:
                 out["repo"] = {"error": r.code, "detail": r.detail, "source": source_of(cfg) if cfg["repo"] else ""}
             kb = key_broker(a.key_file)
-            out["in_use"] = effective(kb, working_urls(sd)) if kb else working_urls(sd)[:MAX_BROKERS]
+            out["in_use"], left = split(kb, working_urls(sd)) if kb else (working_urls(sd)[:MAX_BROKERS], working_urls(sd)[MAX_BROKERS:])
+            if left:
+                out["left_out"] = left                # (1.12.0 fix) over the bound of 9: not used (the client logs them)
             st = read_json(os.path.join(sd, "status.json")) if os.path.exists(os.path.join(sd, "status.json")) else None
             from qnx_common import pid_running
             if isinstance(st, dict) and pid_running(os.path.join(sd, "client.pid")) and isinstance(st.get("brokers"), dict):

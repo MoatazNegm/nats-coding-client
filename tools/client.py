@@ -170,6 +170,11 @@ BROKER_URL_RE = cb.BROKER_URL_RE
 # (1.12.0) independent brokers: one connection to EVERY broker of the list (client_brokers), each with its own reconnect
 RECONNECT_TRIES = 60          # the NATS client's own tries (about one a second) after a connection was lost; then the
                               # session tries again by itself with a back-off (RETRY_FIRST doubled up to RETRY_MAX)
+try:                          # (1.12.0 fix) a self-test lowers it (QNX_TEST_RECONNECT_TRIES) to reach the re-open path fast
+    RECONNECT_TRIES = max(1, int(os.environ.get("QNX_TEST_RECONNECT_TRIES") or RECONNECT_TRIES))
+except ValueError:
+    pass
+AUTH_REFUSALS = 3             # "Authorization Violation" this many times in a row: the broker refuses this key
 RETRY_FIRST, RETRY_MAX = 2.0, 60.0
 LIST_POLL = 5                 # seconds between two looks at the working copy of the list (a change made by
                               # ./app.sh brokers is followed within this time)
@@ -192,6 +197,9 @@ class BrokerSession:
         self.backoff, self.retry_at, self.down_since = RETRY_FIRST, 0.0, now()
         self.standby, self.masters = None, None          # what this broker named in its last announce answer (DR)
         self.wake = None                                 # made in the running loop: ends a wait of the session early
+        self.server_id = ""                              # (1.12.0 fix) the NATS server id of its live connection
+        self.dup_of = ""                                 # (1.12.0 fix) the list entry that is the SAME broker (same
+                                                         # server id): this one is not connected while that one is in use
 
     @property
     def up(self):
@@ -200,6 +208,13 @@ class BrokerSession:
     @property
     def host(self):
         return self.url[len("tls://"):]
+
+
+def server_id_of(nc):
+    """(1.12.0 fix) The id the NATS server gave in its INFO on this connection ("" when it cannot be read)."""
+    info = getattr(nc, "_server_info", None)
+    sid = info.get("server_id") if isinstance(info, dict) else None
+    return sid if isinstance(sid, str) else ""
 
 
 NOT_JUDGED = ("not_open", "not_assigned", "task_hash_mismatch")   # a refusal of the master, not a verdict on a result
@@ -402,7 +417,10 @@ class Client:
         no task: the first broker that is up."""
         b = self.broker_of(tid) if tid else None
         if b:
-            return self.sessions.get(b)
+            s = self.sessions.get(b)
+            if s is not None and s.dup_of and s.dup_of in self.sessions:   # (1.12.0 fix) the same broker under the
+                return self.sessions[s.dup_of]                            # other spelling: its live connection
+            return s
         return self.any_up()
 
     async def request(self, tid, subject, data, timeout=5, s=None):
@@ -466,9 +484,10 @@ class Client:
             die("cannot connect: %s" % (first.error or "no broker reached") +
                 ("" if not self.multi() else " (%d brokers of the list, none reached)" % len(self.sessions)), 4)
         for s, ok in zip(self.ordered(), oks):
-            if not ok:
+            if not ok and not s.dup_of:
                 self.retry_later(s)
                 self.log("broker", s.host, "not reached at the start:", s.error, "(tried again by itself with a back-off)")
+        self.say_left_out()
         self.sync_info()
         up = [s for s in self.ordered() if s.up]
         self.log("client up: connected to", ", ".join((s.nc.connected_url.netloc if getattr(s.nc, "connected_url", None)
@@ -504,14 +523,8 @@ class Client:
         async def err(e):
             if "authorization violation" in str(e).lower():
                 s.auth_errors += 1
-                if s.auth_errors >= 3:
-                    s.refused = "key_refused"
-                    if all(x.refused for x in self.sessions.values()):
-                        self.info["refused"] = "key_refused"     # every broker refuses this key: the client ends
-                        self.stop.set()
-                    else:                                        # only this one: its tenant does not list the key
-                        self.log("broker", s.host, "refuses this key (not in its key list): closed, tried again later")
-                        asyncio.ensure_future(self.drop_conn(s, RETRY_MAX))
+                if s.auth_errors >= AUTH_REFUSALS and not self.key_refused(s):   # only this one refuses: closed,
+                    asyncio.ensure_future(self.drop_conn(s, RETRY_MAX))        # tried again later
         async def disc():
             s.registered = False
             self.sync_info()
@@ -519,6 +532,13 @@ class Client:
                 self.log("disconnected from the broker%s (it is tried again by itself)" % self.at(s))
         async def reco():
             s.auth_errors, s.refused = 0, ""
+            sid = server_id_of(s.nc)                          # (a restarted server has a new id)
+            twin = self.twin_of(s, sid)
+            if twin is not None:                              # (1.12.0 fix) back on the server another entry is on:
+                self.park_dup(s, twin)                        # parked, never two connections that close each other
+                asyncio.ensure_future(self.drop_conn(s, RETRY_MAX))
+                return
+            s.server_id = sid or s.server_id
             self.sync_info()
             self.log("connected again%s: announcing again, holding" % self.at(s), len(self.holding()))
             asyncio.ensure_future(self.announce(s))           # after a reconnect: announce again, with holding
@@ -527,29 +547,75 @@ class Client:
                 s.wake.set()                                  # session tries again by itself, with a back-off
         return dict(error_cb=err, disconnected_cb=disc, reconnected_cb=reco, closed_cb=closed)
 
+    def key_refused(self, s):
+        """(1.12.0 fix) Broker s refuses this key, seen on its live connection (the error callback) or when the session
+        opens it again (session_loop, after the NATS client gave up its own tries): ONE check for both. When EVERY broker
+        of the list refuses it (an entry parked as the same broker as another does not count) the client ends: exit 4,
+        refused key_refused, as one broker alone always did. Else only s is said to refuse it; True when the client ends."""
+        was, s.refused = s.refused, "key_refused"
+        if all(x.refused for x in self.sessions.values() if not x.dup_of):
+            if self.multi() and not self.info["refused"]:
+                self.log("every broker of the list refuses this key: the client stops")
+            self.info["refused"] = "key_refused"     # every broker refuses this key: the client ends
+            self.stop.set()
+            return True
+        if not was:                                  # said once (it is tried again every minute)
+            self.log("broker", s.host, "refuses this key (not in its key list): closed, tried again later")
+        return False
+
+    def twin_of(self, s, sid):
+        """(1.12.0 fix, F4) Another list entry whose live connection is on the same NATS server (sid), or None."""
+        if not sid:
+            return None
+        return next((x for x in self.ordered() if x is not s and x.server_id == sid and not x.closing and not x.dup_of), None)
+
+    def park_dup(self, s, twin):
+        """(1.12.0 fix, F4) s is the same broker as twin (one broker written two ways: case, an IP for a name, a DNS
+        alias): it is not connected (the broker keeps one connection per key and would close the older one, so two
+        would close each other for ever). It stays parked while twin is in the list; messages of its tasks go through
+        twin (route)."""
+        first = s.dup_of != twin.url
+        s.dup_of, s.refused, s.auth_errors, s.server_id = twin.url, "", 0, ""
+        s.error = "same broker as %s (the same server id): not connected twice" % twin.url
+        if first:
+            self.log("broker", s.host, "is the same broker as", twin.host, "(the same server id): not connected twice; "
+                     "it stays unused while", twin.host, "is in the list (write each broker once in the list)")
+
     async def open_session(self, s):
         """Connect one broker: a probe first (a refusal shows at once), then the connection that stays, with its own
         subscription to this client's down subjects. True when it is up; s.error says why not."""
         try:
             probe = await connect(s.url, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], name="qnx-client-probe",
                                   allow_reconnect=False)
+            twin = self.twin_of(s, server_id_of(probe))
             await probe.close()
+            if twin is not None:                             # (1.12.0 fix) the same broker as another entry
+                self.park_dup(s, twin)
+                return False
             nc = await connect(s.url, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], name="qnx-client",
                                max_reconnect_attempts=RECONNECT_TRIES, **self.session_callbacks(s))
         except Exception as e:
             s.error = str(e)[:120] or type(e).__name__
             if "authorization violation" in s.error.lower():
-                s.refused = "key_refused"
-            return False
+                s.auth_errors += 1                          # (1.12.0 fix) counted as on a live connection; the
+            return False                                    # caller (session_loop) asks key_refused()
         if s.closing:
             await nc.close()
             return False
+        sid = server_id_of(nc)
+        twin = self.twin_of(s, sid)                          # (1.12.0 fix) checked and noted with no wait between:
+        if twin is not None:                                 # two entries connected at the same time cannot both stay
+            await nc.close()
+            self.park_dup(s, twin)
+            return False
+        s.server_id, s.dup_of = sid, ""
         async def down(msg, _url=s.url):                     # the one handler of the client, told the broker
             await self.on_down(msg, _url)
         try:
             await nc.subscribe(S.down(self.cid, "*"), queue="one", cb=down)
         except Exception as e:
             s.error = "subscribe: %s" % type(e).__name__
+            s.server_id = ""
             await nc.close()
             return False
         s.nc, s.error, s.refused, s.auth_errors, s.backoff, s.retry_at = nc, "", "", 0, RETRY_FIRST, 0.0
@@ -563,7 +629,7 @@ class Client:
 
     async def drop_conn(self, s, wait):
         nc, s.nc = s.nc, None
-        s.registered = False
+        s.registered, s.server_id = False, ""
         self.retry_later(s, wait)
         self.sync_info()
         try:
@@ -585,16 +651,28 @@ class Client:
         said = ""
         while not s.closing:
             if s.nc is not None and getattr(s.nc, "is_closed", False):
-                s.nc, s.registered = None, False             # the NATS client gave up its reconnect: our back-off now
+                s.nc, s.registered, s.server_id = None, False, ""   # the NATS client gave up its reconnect: our back-off now
                 self.retry_later(s, RETRY_FIRST)
                 self.sync_info()
                 self.log("broker", s.host, "connection closed: tried again by itself with a back-off")
+            if s.nc is None and s.dup_of:                     # (1.12.0 fix) the same broker as another entry: parked
+                if s.dup_of in self.sessions and not self.sessions[s.dup_of].closing:
+                    await self.nap(s, RETRY_MAX)
+                    continue
+                self.log("broker", s.host, "was the same broker as", s.dup_of[len("tls://"):], "which left the list: connecting")
+                s.dup_of, s.error, s.retry_at = "", "", 0.0
             if s.nc is None:
                 if time.time() < s.retry_at:
                     await self.nap(s, s.retry_at - time.time())
                     continue
                 if not await self.open_session(s):
-                    self.retry_later(s, RETRY_MAX if s.refused else None)
+                    if s.dup_of:
+                        self.sync_info()
+                        continue
+                    if s.auth_errors >= AUTH_REFUSALS and self.key_refused(s):   # (1.12.0 fix) the one check,
+                        self.sync_info()                                         # also on this path
+                        return
+                    self.retry_later(s, RETRY_MAX if s.refused else RETRY_FIRST if s.auth_errors else None)
                     if s.error != said:
                         said = s.error
                         self.log("broker", s.host, "not reached:", s.error, "(next try in about %.0f s)" % (s.retry_at - time.time()))
@@ -667,6 +745,9 @@ class Client:
         added = [u for u in want if u not in self.sessions]
         removed = [u for u in self.sessions if u not in want]
         self.want = want
+        for x in self.sessions.values():                  # (1.12.0 fix) an entry parked as the same broker as a
+            if x.dup_of in removed and x.wake is not None:  # removed one connects now
+                x.wake.set()
         for u in removed:
             s = self.sessions.pop(u)
             held = [t for t in self.holding() + list(self.st["outbox"]) if self.broker_of(t.split("~")[0]) == u]
@@ -679,7 +760,17 @@ class Client:
             self.log("broker", s.host, "added to the list: connecting")
         self.sessions = {u: self.sessions[u] for u in self.want if u in self.sessions}
         self.log("brokers in use:", ", ".join(self.want))
+        self.say_left_out()
         self.sync_info()
+
+    def say_left_out(self):
+        """(1.12.0 fix) The list's entries over the bound (9 brokers in all, the key file's first) are not used: logged
+        once for each list that has them (the repo holds at most 8, so only a list edited by hand has them)."""
+        left = cb.split(self.kf["broker_url"], cb.working_urls(self.dir))[1]
+        if left and left != getattr(self, "left_said", None):
+            self.log("broker list: %d entr%s NOT used (at most %d brokers in all, the key file's first): %s" % (
+                len(left), "y" if len(left) == 1 else "ies", cb.MAX_BROKERS, ", ".join(left)))
+        self.left_said = left
 
     async def announce(self, s=None):
         """One announce = one NEW signed envelope (new nonce, sequence number, time). (1.12.0) To ONE broker (s), or to
@@ -824,6 +915,18 @@ class Client:
         if not isinstance(g, dict):
             raise Refused("bad_grant")
         q, tid = str(g.get("q", ""))[:64], str(g.get("task_id", ""))[:64]
+        # (1.12.0 fix) several brokers: a grant that is not for the offer in hand (same q, same broker) is refused while
+        # this client is busy or holds another offer (a late grant of one broker would else queue a second task beside
+        # another broker's). A round-robin grant with QNX_READY_ONLY=0 is the old "queue it" rule and is taken. One
+        # broker alone: every grant is taken, as before (1.11 never checked it).
+        mine = bool(self.offer and self.offer["q"] == q and self.offer.get("broker") == broker)
+        if self.multi() and not mine and not (str(g.get("by", "")) == "round_robin" and not self.a.ready_only):
+            busy = self.st["running"] is not None or bool(self.st["queue"])
+            other = bool(self.offer and self.offer["until"] > time.time())
+            if busy or other:
+                self.log("grant", tid, "refused: not for the offer in hand (%s)" % ("busy" if busy else "another offer in hand") +
+                         (" (broker %s)" % broker[len("tls://"):] if broker else ""))
+                raise Refused("not_ready")
         self.offer = {"q": q, "task_id": tid, "until": time.time() + 60.0, "granted": True, "broker": broker}
         self.log("grant", tid, "by", str(g.get("by", ""))[:16] + (" (broker %s)" % broker[len("tls://"):]
                                                                    if broker and self.multi() else ""))
