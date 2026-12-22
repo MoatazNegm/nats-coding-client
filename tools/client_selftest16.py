@@ -530,15 +530,15 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.10.0" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.11.0" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.10.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.11.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.10.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.11.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):
@@ -706,10 +706,18 @@ def test_brokers(d):
     l2 = cl.learn_brokers(["tls://b1.example:4222", "tls://b2.example:4222"])
     l3 = cl.learn_brokers("tls://x:1")
     many = cl.brokers()
-    step(one == "tls://localhost:4222" and l1 and not l2 and not l3 and list(many) == [
-         "tls://localhost:4222", "tls://b1.example:4222", "tls://b2.example:4222"] and many.startswith("tls://"),
+    base = ["tls://localhost:4222", "tls://b1.example:4222", "tls://b2.example:4222"]
+    step(one == "tls://localhost:4222" and l1 and not l2 and not l3 and sorted(many) == sorted(base) and
+         many.startswith("tls://"),
          "(1.10.0) the brokers the dispatcher names are kept (a bad address left out) and used beside the key file's; "
          "one broker alone: as before")
+    turns = [list(many)] + [list(cl.brokers()) for _ in range(3)]
+    rot = all(any(t == base[i:] + base[:i] for i in range(3)) for t in turns)
+    firsts = [t[0] for t in turns]
+    step(rot and len(set(firsts[:3])) == 3 and firsts[3] == firsts[0] and cl.learn_brokers(base[1:2]) and
+         (q.read_json(cl.p("brokers.json")) or {}).get("turn") == 4,
+         "(1.11.0) round robin: each new connection starts at the next broker (every broker in turn); the list keeps "
+         "its order so a broker that is down is passed to the next")
 
 
 def main():

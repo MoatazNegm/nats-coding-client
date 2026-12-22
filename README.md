@@ -321,6 +321,14 @@ ends with no result. The master then offers the slice to other clients, never to
   master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
   too. Nothing to set up on the client.
 
+## Brokers in turn (1.11.0, broker 1.9.0)
+
+Each new connection of this client starts at the next broker of the list (round robin; where it starts first differs
+from client to client), so the clients spread over the brokers. A broker that is down is passed by: the client goes on
+through the next one, and the dispatchers move to another broker when the home broker is down (broker 1.9.0). A
+message sent while its broker went down is not delivered; the client sends it again when it gets no answer, as
+before. Nothing to set here.
+
 ## Several brokers (1.10.0, broker 1.8.0)
 
 When the brokers of the network are joined (broker 1.8.0), the announce answer names them; the client keeps them

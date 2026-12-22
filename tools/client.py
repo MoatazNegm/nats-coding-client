@@ -319,20 +319,33 @@ class Client:
     def brokers(self):
         """(1.10.0, broker 1.8.0) The brokers this client may use: its key file's first, then every broker of the
         network the dispatcher named (brokers.json, from the announce answer). One address alone: as before. Every
-        broker shows a certificate of the authority this key file pins."""
+        broker shows a certificate of the authority this key file pins.
+        (1.11.0) Round robin: each new connection starts at the next broker in the list (where it starts first differs
+        from client to client), so the clients spread over the brokers; a broker that is down is passed by and the
+        next one is used."""
         out = [self.kf["broker_url"]]
-        for u in (read_json(self.p("brokers.json")) or {}).get("brokers") or []:
+        b = read_json(self.p("brokers.json")) or {}
+        for u in b.get("brokers") or []:
             if isinstance(u, str) and BROKER_URL_RE.match(u) and u not in out:
                 out.append(u)
-        return out[0] if len(out) == 1 else Urls(out)
+        if len(out) == 1:
+            return out[0]
+        turn = b.get("turn") if isinstance(b.get("turn"), int) and not isinstance(b.get("turn"), bool) else 0
+        i = (int(hashlib.sha256(self.cid.encode()).hexdigest()[:8], 16) + turn) % len(out)
+        try:
+            write_json(self.p("brokers.json"), dict(b, turn=(turn + 1) % 1000000))
+        except OSError:
+            pass
+        return Urls(out[i:] + out[:i])
 
     def learn_brokers(self, urls):
         if not isinstance(urls, list):
             return False
         ok = [u for u in urls if isinstance(u, str) and BROKER_URL_RE.match(u)][:9]
-        if not ok or ok == (read_json(self.p("brokers.json")) or {}).get("brokers"):
+        b = read_json(self.p("brokers.json")) or {}
+        if not ok or ok == b.get("brokers"):
             return False
-        write_json(self.p("brokers.json"), {"brokers": ok, "at": now()})
+        write_json(self.p("brokers.json"), dict(b, brokers=ok, at=now()))
         return True
 
     def holding(self):
@@ -360,10 +373,11 @@ class Client:
             self.log("connected again: announcing again, holding", len(self.holding()))
             asyncio.ensure_future(self.announce())            # after a reconnect: announce again, with holding
         try:
-            probe = await connect(self.brokers(), self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"],
+            urls = self.brokers()                          # (1.11.0) this connection's turn of the round robin
+            probe = await connect(urls, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], dont_randomize=True,
                                   name="qnx-client-probe", allow_reconnect=False)   # a refusal shows at once
             await probe.close()
-            self.nc = await connect(self.brokers(), self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"],
+            self.nc = await connect(urls, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], dont_randomize=True,
                                     name="qnx-client", error_cb=err, disconnected_cb=disc, reconnected_cb=reco)
         except Exception as e:
             self.info["refused"] = "connect_failed"; self.save()
