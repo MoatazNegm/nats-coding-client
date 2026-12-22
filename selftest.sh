@@ -6,9 +6,10 @@ need QNX_HOME
 st="$QNX_HOME/selftest-client-$$"
 st16="$QNX_HOME/selftest-client16-$$"
 stg="$QNX_HOME/selftest-clientgate-$$"
+stb="$QNX_HOME/selftest-clientbrokers-$$"
 # However this self-test ends (its last line, Ctrl-C, a TERM from a time limit, a closed terminal): its throwaway directory
 # is removed here. A stopped self-test ends with exit code 130 (INT), 143 (TERM) or 129 (HUP).
-cleanup() { trap '' INT TERM HUP; rm -rf "$QNX_HOME/selftest-skillmd-$$"; rm -rf "$st" "$st16" "$stg"; }
+cleanup() { trap '' INT TERM HUP; rm -rf "$QNX_HOME/selftest-skillmd-$$"; rm -rf "$st" "$st16" "$stg" "$stb"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 # Part 0: docs/SKILL.md (the skill this app is built on) still fits the skill format. Needs nothing.
 sk="$QNX_HOME/selftest-skillmd-$$/nats-role-client"; mkdir -p "$sk" && cp docs/SKILL.md "$sk/"   # the check wants the skill's own directory name
@@ -21,4 +22,8 @@ rm -rf "$st16"
 # Part 3 (coder 1.6): the go-ahead gate (tools/supervisor_runner.py as the runner of a real client; short times). No broker.
 if "$PY" tools/client_selftest_gate.py --dir "$stg"; then ok "client gate self-test (no broker needed)"; else bad "client gate self-test (lines above)"; fi
 rm -rf "$stg"
+# Part 4 (1.12.0): independent brokers. Part A needs no broker; part B (three local brokers) runs when QNX_TEST_SERVER_BIN
+# (a nats-server binary) and QNX_TEST_BROKER_TOOLS (the broker app's tools directory) are set.
+if "$PY" tools/client_selftest_brokers.py --dir "$stb"; then ok "client brokers self-test (1.12.0)"; else bad "client brokers self-test (lines above)"; fi
+rm -rf "$stb"
 finish selftest

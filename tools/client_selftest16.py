@@ -530,15 +530,15 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.11.0" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.12.0" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.11.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.12.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.11.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.12.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):
@@ -697,27 +697,22 @@ def test_chat(d):
 
 
 def test_brokers(d):
-    """(1.10.0, broker 1.8.0) the brokers of the network: learned from the announce answer, used with the key file's."""
+    """(1.12.0) the brokers this client connects to, all at once: the key file's first, then the working copy of the
+    shared list (brokers.json); a list LEARNED from a dispatcher (1.10/1.11, no "source") is never used; at most 9."""
+    import client_brokers as cb
     d = os.path.join(d, "brokers")
     os.makedirs(d, mode=0o700)
     cl = make_client(d, q.Key(q.new_seed()[0]).pub)
     one = cl.brokers()
-    l1 = cl.learn_brokers(["tls://b1.example:4222", "tls://b2.example:4222", "http://bad:1", "tls://bad host:1"])
-    l2 = cl.learn_brokers(["tls://b1.example:4222", "tls://b2.example:4222"])
-    l3 = cl.learn_brokers("tls://x:1")
+    q.write_json(cl.p("brokers.json"), {"brokers": ["tls://b1.example:4222"], "turn": 3, "at": q.now()})   # 1.11's file
+    learned = cl.brokers()
+    cb.working_write(cl.dir, ["tls://b1.example:4222", "tls://localhost:4222", "tls://b2.example:4222", "http://bad:1"] +
+                     ["tls://n%d.example:4222" % i for i in range(10)], "local")
     many = cl.brokers()
-    base = ["tls://localhost:4222", "tls://b1.example:4222", "tls://b2.example:4222"]
-    step(one == "tls://localhost:4222" and l1 and not l2 and not l3 and sorted(many) == sorted(base) and
-         many.startswith("tls://"),
-         "(1.10.0) the brokers the dispatcher names are kept (a bad address left out) and used beside the key file's; "
-         "one broker alone: as before")
-    turns = [list(many)] + [list(cl.brokers()) for _ in range(3)]
-    rot = all(any(t == base[i:] + base[:i] for i in range(3)) for t in turns)
-    firsts = [t[0] for t in turns]
-    step(rot and len(set(firsts[:3])) == 3 and firsts[3] == firsts[0] and cl.learn_brokers(base[1:2]) and
-         (q.read_json(cl.p("brokers.json")) or {}).get("turn") == 4,
-         "(1.11.0) round robin: each new connection starts at the next broker (every broker in turn); the list keeps "
-         "its order so a broker that is down is passed to the next")
+    step(one == ["tls://localhost:4222"] and learned == one and not hasattr(cl, "learn_brokers") and
+         many[:3] == ["tls://localhost:4222", "tls://b1.example:4222", "tls://b2.example:4222"] and len(many) == 9,
+         "(1.12.0) the key file's broker first, then the working copy's (no repeat, a bad address left out, at most 9); "
+         "a list learned from a dispatcher (1.10/1.11) is not used; one broker alone: as before")
 
 
 def main():
