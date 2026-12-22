@@ -34,7 +34,15 @@ status        (coder 1.6, the client supervisor) status TASK_ID CODE: one signed
 notices       (coder 1.6) notices [TASK_ID] [--last N]: the master's notices this client accepted, decoded, one JSON
               line each (notices/<task>.jsonl, notices/_master.jsonl for alive)
 health        (coder 1.6) one JSON line: client_running, connected, registered, last_alive_ago_s, master_down (no
-              alive for 65 minutes), broker_down (not connected or not registered for 5 minutes)
+              alive for 65 minutes), broker_down (not connected or not registered for 5 minutes); (1.12.0) with
+              several brokers: connected / registered = at least one broker, broker_down = NO broker up and registered
+              for 5 minutes, and "brokers" names each one
+(1.12.0) Independent brokers: the client holds ONE connection to EVERY broker of its list (the key file's broker first,
+then the shared list's, tools/client_brokers.py; ./app.sh brokers list|add|remove|refresh) and listens on all of them.
+The client is busy as a whole (one running task, one queue, one offer in hand for all brokers). A task stays on the
+broker it came from: its claim, statuses, progress, result, files_received and session go back through that broker (a
+message for a broker that is down waits and goes when it is back); a chat answer goes back the way the master's
+message came. Announce and leave go to every broker.
 (coder 1.6, the go-ahead gate) A runner may END a task with NO result: it writes tasks/<id>/refused.json {"code": C}
 (C one of claim_timeout, exhausted, drop:ambiguous, barred: REFUSALS) and exits 0. Nothing is published and nothing is
 sent: the task is done here with the outcome "refused", as a withdrawn one (no failure counts at the master; the
@@ -54,7 +62,7 @@ and on its git host with --unpublish-cmd). The session bridge never sends a body
 body_too_large instead.
 The client only dials out. It pins the certificate authority and the master's public key from the
 key file, acts on a task or a note only with a valid master signature, and never prints the seed."""
-import argparse, asyncio, errno, glob, hashlib, json, os, re, secrets, shlex, shutil, signal, sys, time, traceback
+import argparse, asyncio, errno, glob, hashlib, json, os, random, re, secrets, shlex, shutil, signal, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qnx_common import _task_dir, _plain  # noqa: E402  (validator run 28) the spool readers that never follow a link
 from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_line, canon, check_chunk, check_files,
@@ -69,6 +77,7 @@ import client_dr  # noqa: E402  (1.4.0) a delegated standby master
 import client_chat  # noqa: E402  (1.8.0) free chat with the masters through the broker
 from client_records import slice_of, bar_add, barred_read  # noqa: E402  (coder 1.6) slices this client is barred from
 from qnx_common import RESULT_TTL  # noqa: E402
+import client_brokers as cb  # noqa: E402  (1.12.0) the list of brokers: every one at the same time
 
 CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4): replies as a pull request on the
                                              # master's temp repo, answers an offer only when free (ready only);
@@ -157,14 +166,40 @@ def load_key_file(path, release_check=True):
     return kf, key
 
 
-BROKER_URL_RE = re.compile(r"^tls://[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$")
+BROKER_URL_RE = cb.BROKER_URL_RE
+# (1.12.0) independent brokers: one connection to EVERY broker of the list (client_brokers), each with its own reconnect
+RECONNECT_TRIES = 60          # the NATS client's own tries (about one a second) after a connection was lost; then the
+                              # session tries again by itself with a back-off (RETRY_FIRST doubled up to RETRY_MAX)
+RETRY_FIRST, RETRY_MAX = 2.0, 60.0
+LIST_POLL = 5                 # seconds between two looks at the working copy of the list (a change made by
+                              # ./app.sh brokers is followed within this time)
+CHAT_FROM_MAX = 500           # the masters' chat messages whose broker is remembered (the answer goes back that way)
 
 
-class Urls(list):
-    """(1.10.0) Several broker addresses for one connection (a network of brokers): the NATS client takes a list and
-    goes through another broker when one is away; qnx_common.connect asks the address for its tls:// start."""
-    def startswith(self, p):
-        return all(u.startswith(p) for u in self)
+class BrokerDown(ConnectionError):
+    """(1.12.0) The broker a message must go through is not connected now (or left the list): nothing was sent."""
+
+
+class BrokerSession:
+    """(1.12.0) One broker of the list: its own NATS connection with its own reconnect, error / disconnect / reconnect
+    callbacks, its own subscription to this client's down subjects (the client's one on_down handler), its own
+    announce loop and registered flag, and a back-off while it cannot be reached. The client's own state (running,
+    queue, the offer in hand) stays ONE for all brokers (the busy rule)."""
+    def __init__(self, url):
+        self.url, self.nc, self.task = url, None, None
+        self.registered, self.closing, self.refused = False, False, ""
+        self.announces, self.code, self.error, self.auth_errors = 0, "", "", 0
+        self.backoff, self.retry_at, self.down_since = RETRY_FIRST, 0.0, now()
+        self.standby, self.masters = None, None          # what this broker named in its last announce answer (DR)
+        self.wake = None                                 # made in the running loop: ends a wait of the session early
+
+    @property
+    def up(self):
+        return self.nc is not None and bool(getattr(self.nc, "is_connected", False)) and not self.closing
+
+    @property
+    def host(self):
+        return self.url[len("tls://"):]
 
 
 NOT_JUDGED = ("not_open", "not_assigned", "task_hash_mismatch")   # a refusal of the master, not a verdict on a result
@@ -272,6 +307,11 @@ class Client:
                          "whatever a runner can read can end up in a PUBLIC result repo" % n)
         self.result_root = os.path.abspath(a.result_root or self.p("result-repos"))
         self.offer = None                                     # the offer this client said 'ready' to, until grant or withdraw
+        # (1.12.0) one session per broker of the list (key file's first); want = the list in use, in its order
+        self.sessions, self.want = {}, []
+        self.passed = set()                                   # brokers whose offer was left unanswered for another's
+        self.list_error = ""
+        self.outbox_said = set()                              # results whose wait for their broker was logged
         self.terms = ""
         if a.terms_file:
             with open(a.terms_file, "rb") as f:
@@ -317,36 +357,92 @@ class Client:
         return check_msg_size(canon(seal(self.key, kind, data, self.seq, task_id=task_id, expires_at=expires_at)))
 
     def brokers(self):
-        """(1.10.0, broker 1.8.0) The brokers this client may use: its key file's first, then every broker of the
-        network the dispatcher named (brokers.json, from the announce answer). One address alone: as before. Every
-        broker shows a certificate of the authority this key file pins.
-        (1.11.0) Round robin: each new connection starts at the next broker in the list (where it starts first differs
-        from client to client), so the clients spread over the brokers; a broker that is down is passed by and the
-        next one is used."""
-        out = [self.kf["broker_url"]]
-        b = read_json(self.p("brokers.json")) or {}
-        for u in b.get("brokers") or []:
-            if isinstance(u, str) and BROKER_URL_RE.match(u) and u not in out:
-                out.append(u)
-        if len(out) == 1:
-            return out[0]
-        turn = b.get("turn") if isinstance(b.get("turn"), int) and not isinstance(b.get("turn"), bool) else 0
-        i = (int(hashlib.sha256(self.cid.encode()).hexdigest()[:8], 16) + turn) % len(out)
-        try:
-            write_json(self.p("brokers.json"), dict(b, turn=(turn + 1) % 1000000))
-        except OSError:
-            pass
-        return Urls(out[i:] + out[:i])
+        """(1.12.0) The brokers this client connects to, ALL at the same time: its key file's first, then those of the
+        working copy of the shared list (brokers.json, from the private list repo; client_brokers), at most 9. A
+        list learned from a dispatcher (1.10/1.11) is not used. One address alone: as before."""
+        return cb.effective(self.kf["broker_url"], cb.working_urls(self.dir))
 
-    def learn_brokers(self, urls):
-        if not isinstance(urls, list):
-            return False
-        ok = [u for u in urls if isinstance(u, str) and BROKER_URL_RE.match(u)][:9]
-        b = read_json(self.p("brokers.json")) or {}
-        if not ok or ok == b.get("brokers"):
-            return False
-        write_json(self.p("brokers.json"), dict(b, brokers=ok, at=now()))
-        return True
+    # ---------- (1.12.0) the broker sessions: which connection a message goes through ----------
+    def ordered(self):
+        """The sessions in the order of the list (the key file's broker first)."""
+        return [self.sessions[u] for u in self.want if u in self.sessions] + \
+               [s for u, s in self.sessions.items() if u not in self.want]
+
+    @property
+    def nc(self):
+        """The connection of the first broker of the list (the key file's), or None: for a caller of one broker.
+        Messages go through route()."""
+        for s in self.ordered():
+            return s.nc
+        return None
+
+    @nc.setter
+    def nc(self, nc):
+        """One broker alone, the key file's, on the given connection (a caller of one broker; the self-tests' fake)."""
+        s = BrokerSession(self.kf["broker_url"])
+        s.nc = nc
+        self.sessions, self.want = {s.url: s}, [s.url]
+
+    def broker_of(self, tid):
+        """The broker a task came from (kept in its record in state.json: tasks, then done), or None."""
+        for rec in (self.st["tasks"].get(tid), self.st["done"].get(tid)):
+            if isinstance(rec, dict) and isinstance(rec.get("broker"), str) and rec["broker"]:
+                return rec["broker"]
+        return None
+
+    def any_up(self):
+        """The first broker of the list that is connected now, or None."""
+        return next((s for s in self.ordered() if s.up), None)
+
+    def route(self, tid=""):
+        """(1.12.0, decision A) The session a message about task tid goes through: the broker the task came from, for
+        its whole life (claim, status, progress, result, files_received, session bridge). A task of a broker that is
+        down: that session (nothing is sent now; the message waits and goes when it is back). A task of a broker that
+        left the list: None (the message waits). A task that names no broker (taken before 1.12.0) and a message about
+        no task: the first broker that is up."""
+        b = self.broker_of(tid) if tid else None
+        if b:
+            return self.sessions.get(b)
+        return self.any_up()
+
+    async def request(self, tid, subject, data, timeout=5, s=None):
+        """nc.request through the session of route(tid) (or s); BrokerDown when it is not connected (nothing sent)."""
+        s = s or self.route(tid)
+        if s is None or not s.up:
+            raise BrokerDown("broker %s not connected" % (s.host if s else "-"))
+        return await s.nc.request(subject, data, timeout=timeout)
+
+    def keep_broker(self, tid, rec):
+        """The done record of a task keeps the broker of its task record (the task record goes when it ends)."""
+        b = self.broker_of(tid)
+        if b and isinstance(rec, dict):
+            rec.setdefault("broker", b)
+        return rec
+
+    def multi(self):
+        return len(self.sessions) > 1
+
+    def at(self, s):
+        """' (broker HOST)' in a log line when there are several brokers; nothing with one (the log as before)."""
+        return " (broker %s)" % s.host if s is not None and self.multi() else ""
+
+    def sync_info(self):
+        """status.json: connected / registered for every broker, and overall (connected: any broker; registered: any
+        broker connected AND registered, so broker_down counts only when NO broker is up and registered)."""
+        ss = self.ordered()
+        if ss:
+            t = now()
+            for s in ss:
+                if s.up and s.registered:
+                    s.down_since = None
+                elif not s.down_since:
+                    s.down_since = t
+            self.info["connected"] = any(s.up for s in ss)
+            self.info["registered"] = any(s.up and s.registered for s in ss)
+            self.info["brokers"] = {s.url: {"connected": s.up, "registered": s.up and s.registered,
+                                            "announces": s.announces, "code": s.code, "error": s.error,
+                                            "down_since": s.down_since} for s in ss}
+        self.save()
 
     def holding(self):
         return ([self.st["running"]] if self.st["running"] else []) + list(self.st["queue"])
@@ -358,79 +454,263 @@ class Client:
         self.fr_logged = set()                                # (1.2.1) tasks whose kept fix repo was logged as legacy
         self.flush_lock = asyncio.Lock()
         self.spool_stuck = set()                              # (validator run 23) spool entries said once
-        async def err(e):
-            if "authorization violation" in str(e).lower():
-                self.auth_errors += 1
-                if self.auth_errors >= 3:
-                    self.info["refused"] = "key_refused"
-                    self.stop.set()
-        async def disc():
-            self.info.update(connected=False, registered=False); self.save()
-            self.log("disconnected from the broker (it is tried again by itself)")
-        async def reco():
-            self.auth_errors = 0
-            self.info["connected"] = True
-            self.log("connected again: announcing again, holding", len(self.holding()))
-            asyncio.ensure_future(self.announce())            # after a reconnect: announce again, with holding
-        try:
-            urls = self.brokers()                          # (1.11.0) this connection's turn of the round robin
-            probe = await connect(urls, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], dont_randomize=True,
-                                  name="qnx-client-probe", allow_reconnect=False)   # a refusal shows at once
-            await probe.close()
-            self.nc = await connect(urls, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], dont_randomize=True,
-                                    name="qnx-client", error_cb=err, disconnected_cb=disc, reconnected_cb=reco)
-        except Exception as e:
+        self.list_cfg = cb.config()
+        # (1.12.0) one connection to EVERY broker of the list, made at the same time. The start fails (as before) only
+        # when NO broker can be connected; a broker that cannot is tried again by its own session, with a back-off.
+        self.want = self.brokers()
+        self.sessions = {u: BrokerSession(u) for u in self.want}
+        oks = await asyncio.gather(*(self.open_session(s) for s in self.ordered()))
+        if not any(oks):
             self.info["refused"] = "connect_failed"; self.save()
-            die("cannot connect: %s" % (str(e)[:120] or type(e).__name__), 4)
-        self.info["connected"] = True
-        self.log("client up: connected to", (self.nc.connected_url.netloc if self.nc.connected_url else self.kf["broker_url"]), "as", self.cid, "capabilities", ",".join(self.caps),
-                 "queue", len(self.st["queue"]), "running", self.st["running"] or "-")
+            first = self.ordered()[0]
+            die("cannot connect: %s" % (first.error or "no broker reached") +
+                ("" if not self.multi() else " (%d brokers of the list, none reached)" % len(self.sessions)), 4)
+        for s, ok in zip(self.ordered(), oks):
+            if not ok:
+                self.retry_later(s)
+                self.log("broker", s.host, "not reached at the start:", s.error, "(tried again by itself with a back-off)")
+        self.sync_info()
+        up = [s for s in self.ordered() if s.up]
+        self.log("client up: connected to", ", ".join((s.nc.connected_url.netloc if getattr(s.nc, "connected_url", None)
+                                                       else s.host) for s in up), "as", self.cid, "capabilities",
+                 ",".join(self.caps), "queue", len(self.st["queue"]), "running", self.st["running"] or "-",
+                 *(["brokers up", "%d of %d" % (len(up), len(self.sessions))] if self.multi() else []))
         write_pid(self.p("client.pid"))                   # number + start time: the identity test of every reader
-        await self.nc.subscribe(S.down(self.cid, "*"), queue="one", cb=self.on_down)
-        for s in (signal.SIGTERM, signal.SIGINT):
-            asyncio.get_event_loop().add_signal_handler(s, self.stop.set)
-        tasks = [asyncio.ensure_future(self.announce_loop()), asyncio.ensure_future(self.worker()),
-                 asyncio.ensure_future(self.requests_loop()), asyncio.ensure_future(self.status_loop())]
+        for sg in (signal.SIGTERM, signal.SIGINT):
+            asyncio.get_event_loop().add_signal_handler(sg, self.stop.set)
+        for s in self.ordered():
+            s.task = asyncio.ensure_future(self.session_loop(s))
+        tasks = [asyncio.ensure_future(self.worker()), asyncio.ensure_future(self.requests_loop()),
+                 asyncio.ensure_future(self.status_loop()), asyncio.ensure_future(self.list_loop())]
         self.wake.set()
         await self.stop.wait()
-        for t in tasks:
+        for t in tasks + [s.task for s in self.ordered() if s.task]:
             t.cancel()
         if self.proc and self.proc.returncode is None:
             self.proc.kill()
-        self.log("stop: leaving the broker; queue kept on disk:", len(self.st["queue"]), "running:", self.st["running"] or "-")
-        if self.nc.is_connected:
-            try:
-                self.left = True
-                await self.nc.request(S.up(self.cid, "leave"), self.sealed("leave", {}), timeout=2)
-            except Exception:
-                pass
-        try:
-            await self.nc.close()
-        except Exception:
-            pass
-        self.info.update(connected=False, registered=False); self.save()
+        self.log("stop: leaving the broker%s; queue kept on disk:" % ("s" if self.multi() else ""), len(self.st["queue"]),
+                 "running:", self.st["running"] or "-")
+        self.left = True
+        await asyncio.gather(*(self.close_session(s, leave=True) for s in self.ordered()))
+        self.info.update(connected=False, registered=False)
+        for b in (self.info.get("brokers") or {}).values():
+            b.update(connected=False, registered=False)
+        self.save()
         if self.info["refused"]:
             die("the broker refuses this key (not in the key list)", 4)
 
-    async def announce(self):
-        """One announce = one NEW signed envelope (new nonce, sequence number, time)."""
-        self.old_spool()
-        if self.left or not self.nc.is_connected:
+    def session_callbacks(self, s):
+        """The error / disconnect / reconnect / closed callbacks of one broker's connection."""
+        async def err(e):
+            if "authorization violation" in str(e).lower():
+                s.auth_errors += 1
+                if s.auth_errors >= 3:
+                    s.refused = "key_refused"
+                    if all(x.refused for x in self.sessions.values()):
+                        self.info["refused"] = "key_refused"     # every broker refuses this key: the client ends
+                        self.stop.set()
+                    else:                                        # only this one: its tenant does not list the key
+                        self.log("broker", s.host, "refuses this key (not in its key list): closed, tried again later")
+                        asyncio.ensure_future(self.drop_conn(s, RETRY_MAX))
+        async def disc():
+            s.registered = False
+            self.sync_info()
+            if not s.closing:                                 # closed on purpose (taken out of the list, stop): not said
+                self.log("disconnected from the broker%s (it is tried again by itself)" % self.at(s))
+        async def reco():
+            s.auth_errors, s.refused = 0, ""
+            self.sync_info()
+            self.log("connected again%s: announcing again, holding" % self.at(s), len(self.holding()))
+            asyncio.ensure_future(self.announce(s))           # after a reconnect: announce again, with holding
+        async def closed():
+            if s.wake is not None:                            # the NATS client gave up (or it was closed): the
+                s.wake.set()                                  # session tries again by itself, with a back-off
+        return dict(error_cb=err, disconnected_cb=disc, reconnected_cb=reco, closed_cb=closed)
+
+    async def open_session(self, s):
+        """Connect one broker: a probe first (a refusal shows at once), then the connection that stays, with its own
+        subscription to this client's down subjects. True when it is up; s.error says why not."""
+        try:
+            probe = await connect(s.url, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], name="qnx-client-probe",
+                                  allow_reconnect=False)
+            await probe.close()
+            nc = await connect(s.url, self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"], name="qnx-client",
+                               max_reconnect_attempts=RECONNECT_TRIES, **self.session_callbacks(s))
+        except Exception as e:
+            s.error = str(e)[:120] or type(e).__name__
+            if "authorization violation" in s.error.lower():
+                s.refused = "key_refused"
+            return False
+        if s.closing:
+            await nc.close()
+            return False
+        async def down(msg, _url=s.url):                     # the one handler of the client, told the broker
+            await self.on_down(msg, _url)
+        try:
+            await nc.subscribe(S.down(self.cid, "*"), queue="one", cb=down)
+        except Exception as e:
+            s.error = "subscribe: %s" % type(e).__name__
+            await nc.close()
+            return False
+        s.nc, s.error, s.refused, s.auth_errors, s.backoff, s.retry_at = nc, "", "", 0, RETRY_FIRST, 0.0
+        return True
+
+    def retry_later(self, s, wait=None):
+        """The next try of a broker that could not be connected: RETRY_FIRST, doubled each time up to RETRY_MAX."""
+        w = wait if wait is not None else s.backoff
+        s.retry_at = time.time() + w * (0.8 + 0.4 * random.random())
+        s.backoff = min(max(s.backoff, RETRY_FIRST) * 2, RETRY_MAX)
+
+    async def drop_conn(self, s, wait):
+        nc, s.nc = s.nc, None
+        s.registered = False
+        self.retry_later(s, wait)
+        self.sync_info()
+        try:
+            await nc.close()
+        except Exception:
+            pass
+
+    async def nap(self, s, secs):
+        s.wake.clear()
+        try:
+            await asyncio.wait_for(s.wake.wait(), max(0.05, secs))
+        except asyncio.TimeoutError:
+            pass
+
+    async def session_loop(self, s):
+        """One broker's own life: connected (or tried again with a back-off, never in the way of the others), one
+        announce every --announce-interval while it is up (plan 18.4, Review 8)."""
+        s.wake = asyncio.Event()
+        said = ""
+        while not s.closing:
+            if s.nc is not None and getattr(s.nc, "is_closed", False):
+                s.nc, s.registered = None, False             # the NATS client gave up its reconnect: our back-off now
+                self.retry_later(s, RETRY_FIRST)
+                self.sync_info()
+                self.log("broker", s.host, "connection closed: tried again by itself with a back-off")
+            if s.nc is None:
+                if time.time() < s.retry_at:
+                    await self.nap(s, s.retry_at - time.time())
+                    continue
+                if not await self.open_session(s):
+                    self.retry_later(s, RETRY_MAX if s.refused else None)
+                    if s.error != said:
+                        said = s.error
+                        self.log("broker", s.host, "not reached:", s.error, "(next try in about %.0f s)" % (s.retry_at - time.time()))
+                    self.sync_info()
+                    continue
+                said = ""
+                self.log("connected to the broker", s.host, "(%d of %d brokers up)" % (
+                    len([x for x in self.sessions.values() if x.up]), len(self.sessions)))
+                self.sync_info()
+            await self.announce(s)
+            await self.nap(s, self.a.announce_interval)
+
+    async def close_session(self, s, leave=False):
+        """Close one broker's connection (a broker taken out of the list, or the client stops); with leave, the broker
+        is told first (its dispatcher takes this client out of its register)."""
+        s.closing = True
+        if s.task and s.task is not asyncio.current_task():
+            s.task.cancel()
+        nc, s.registered = s.nc, False
+        if nc is not None and leave and getattr(nc, "is_connected", False):
+            try:
+                await nc.request(S.up(self.cid, "leave"), self.sealed("leave", {}), timeout=2)
+            except Exception:
+                pass
+        if nc is not None:
+            try:
+                await nc.close()
+            except Exception:
+                pass
+
+    async def list_loop(self):
+        """(1.12.0) The list of brokers: read from the private list repo at the start and every QNX_BROKER_LIST_EVERY
+        seconds (the last good copy stays when GitHub cannot be read); the working copy looked at every LIST_POLL
+        seconds; a change opens the new connections and closes the removed ones, without a restart."""
+        cfg, last = self.list_cfg, 0.0
+        while True:
+            if cfg["repo"] and time.time() - last >= cfg["every"]:
+                last = time.time()
+                try:
+                    old, new, bad = await asyncio.get_event_loop().run_in_executor(None, cb.refresh, self.dir, cfg)
+                    if self.list_error:
+                        self.log("broker list read from GitHub again (%s)" % cb.source_of(cfg))
+                    self.list_error = ""
+                    if old != new:
+                        self.log("broker list changed (%s): now %s; added %s; removed %s" % (
+                            cb.source_of(cfg), ", ".join(new) or "none (the key file's broker only)",
+                            ", ".join(u for u in new if u not in old) or "-", ", ".join(u for u in old if u not in new) or "-"))
+                    if bad:
+                        self.log("broker list: %d entr%s left out (not tls://HOST:PORT)" % (len(bad), "y" if len(bad) == 1 else "ies"))
+                except Refused as r:
+                    if r.code != self.list_error:
+                        self.list_error = r.code
+                        self.log("broker list not read from GitHub: %s (%s); the last good copy stays (%d broker(s))" % (
+                            r.code, r.detail[:160], len(cb.working_urls(self.dir))))
+                except Exception as e:
+                    if self.list_error != type(e).__name__:
+                        self.list_error = type(e).__name__
+                        self.log("broker list not read from GitHub:", type(e).__name__, "(the last good copy stays)")
+            try:
+                await self.follow_list()
+            except Exception:
+                self.log("error", traceback.format_exc()[-400:])
+            await asyncio.sleep(LIST_POLL)
+
+    async def follow_list(self):
+        """The connections follow the list in use: a new broker gets its session, a removed one is closed."""
+        want = self.brokers()
+        if want == self.want:
             return
+        added = [u for u in want if u not in self.sessions]
+        removed = [u for u in self.sessions if u not in want]
+        self.want = want
+        for u in removed:
+            s = self.sessions.pop(u)
+            held = [t for t in self.holding() + list(self.st["outbox"]) if self.broker_of(t.split("~")[0]) == u]
+            self.log("broker", s.host, "taken out of the list: its connection is closed" +
+                     (" (%d task(s) of it still here: their messages wait until it is in the list again)" % len(held) if held else ""))
+            await self.close_session(s, leave=True)
+        for u in added:
+            s = self.sessions[u] = BrokerSession(u)
+            s.task = asyncio.ensure_future(self.session_loop(s))
+            self.log("broker", s.host, "added to the list: connecting")
+        self.sessions = {u: self.sessions[u] for u in self.want if u in self.sessions}
+        self.log("brokers in use:", ", ".join(self.want))
+        self.sync_info()
+
+    async def announce(self, s=None):
+        """One announce = one NEW signed envelope (new nonce, sequence number, time). (1.12.0) To ONE broker (s), or to
+        every broker of the list (s None): each gets its own envelope."""
+        self.old_spool()
+        if s is None:
+            await asyncio.gather(*(self.announce_one(x) for x in self.ordered()))
+        elif not await self.announce_one(s):
+            return
+        self.sync_info()
+        await self.flush_outbox()
+
+    async def announce_one(self, s):
+        if self.left or not s.up:
+            return False
         caps = list(self.caps) + ([client_dr.MASTERS_TAG] if client_dr.MASTERS_TAG not in self.caps else [])   # (1.6.8)
         d = {"capabilities": caps, "client_version": announce_version(), "holding": self.holding(),
              "terms_sha256": self.terms}
         try:
-            was = self.info.get("registered")
-            res = loads((await self.nc.request(S.up(self.cid, "announce"), self.sealed("announce", d), timeout=5)).data)
-            self.info["registered"] = bool(res.get("ok"))
+            was = s.registered
+            res = loads((await s.nc.request(S.up(self.cid, "announce"), self.sealed("announce", d), timeout=5)).data)
+            s.registered = bool(res.get("ok"))
             # logged when the answer changes AND for the first answer of a run (a client that starts unregistered
             # and is refused would otherwise say nothing about why)
-            if self.info["registered"] != was or not self.info["announces"] or res.get("code", "") != self.info.get("announce_code", ""):
-                self.log("announce answered by the broker: registered" if res.get("ok") else
-                         "announce answered by the broker: NOT registered, code %s" % res.get("code", ""))
+            if s.registered != was or not s.announces or res.get("code", "") != s.code:
+                self.log(("announce answered by the broker%s: registered" % self.at(s)) if res.get("ok") else
+                         "announce answered by the broker%s: NOT registered, code %s" % (self.at(s), res.get("code", "")))
+            s.announces += 1
+            s.code = res.get("code", "")
             self.info["announces"] += 1
-            self.info["announce_code"] = res.get("code", "")
+            self.info["announce_code"] = s.code
             if isinstance(res, dict) and res.get("delegation"):  # (1.4.0) the latest note of the primary
                 try:
                     if client_dr.take(self.dir, self.master, res["delegation"]):
@@ -438,36 +718,40 @@ class Client:
                 except Refused as r:
                     self.log("delegation note refused", r.code)
             if isinstance(res, dict) and "standby_public_key" in res:   # (1.6.5) the standby the broker names
-                if client_dr.take_broker(self.dir, res["standby_public_key"]):
-                    self.log("standby named by the broker:", (res["standby_public_key"] or "none")[:8])
-            if isinstance(res, dict) and self.learn_brokers(res.get("brokers")):   # (1.10.0) a network of brokers
-                self.log("brokers of the network named by the broker:", ", ".join(res["brokers"]),
-                         "(used from the next connection on)")
+                s.standby = res["standby_public_key"]
             if isinstance(res, dict) and isinstance(res.get("masters"), dict):   # (1.6.8) every master of the network
-                if client_dr.take_masters(self.dir, res["masters"]):
-                    self.log("masters of the network named by the broker:", ",".join(sorted(
-                        k for k in res["masters"] if k in client_dr.NET_IDS)) or "none besides the pair")
+                s.masters = res["masters"]
+            self.take_dr()
+            # (1.12.0) "brokers" of a joined network (broker 1.8/1.9) is NOT used: the list comes from brokers.json
         except Exception as e:
-            self.info["registered"] = False
-            self.log("announce not answered", type(e).__name__)
-        self.save()
-        await self.flush_outbox()
+            s.registered = False
+            self.log("announce not answered%s" % self.at(s), type(e).__name__)
+        return True
 
-    async def announce_loop(self):
-        while True:                                           # repeat while connected (plan 18.4, Review 8)
-            await self.announce()
-            await asyncio.sleep(self.a.announce_interval)
+    def take_dr(self):
+        """(1.12.0) The standby and the further masters as the brokers name them: the first broker of the list that
+        names them counts (the same with one broker as before; no flip between brokers that differ)."""
+        ss = self.ordered()
+        sb = next((s.standby for s in ss if s.standby is not None), None)
+        if sb is not None and client_dr.take_broker(self.dir, sb):
+            self.log("standby named by the broker:", (sb or "none")[:8])
+        ms = next((s.masters for s in ss if s.masters is not None), None)
+        if ms is not None and client_dr.take_masters(self.dir, ms):
+            self.log("masters of the network named by the broker:", ",".join(sorted(
+                k for k in ms if k in client_dr.NET_IDS)) or "none besides the pair")
 
     # ---------- what the broker sends down ----------
-    async def on_down(self, msg):
+    async def on_down(self, msg, broker=None):
+        """Every broker's down subjects come here (one handler for all; broker = the URL of the broker it came from).
+        The checks run on the ONE client state, so an offer of any broker meets the same busy rule."""
         what = msg.subject.rsplit(".", 1)[1]
         try:
             if what == "offer":
-                out = self.take_offer(loads(msg.data))
+                out = self.take_offer(loads(msg.data), broker)
             elif what == "grant":
-                out = canon(self.take_grant(loads(msg.data)))
+                out = canon(self.take_grant(loads(msg.data), broker))
             elif what == "withdraw":
-                return self.offer_withdrawn(loads(msg.data))
+                return self.offer_withdrawn(loads(msg.data), broker)
             elif what == "busy":                              # (the question of a broker before the offers)
                 q = loads(msg.data).get("q", "")
                 out = self.sealed("busy", {"re": str(q)[:64], "busy": self.st["running"] is not None,
@@ -480,11 +764,11 @@ class Client:
                     store_chunk(self.p("spool"), c)
                     out = canon({"ok": True})
             elif what == "task":
-                out = self.take_task(loads(msg.data))
+                out = self.take_task(loads(msg.data), broker)
             elif what == "notice":
                 out = canon(self.take_notice(loads(msg.data)))
             elif what == "chat":                              # (1.8.0) a master's words for this client
-                out = canon(self.take_chat(loads(msg.data)))
+                out = canon(self.take_chat(loads(msg.data), broker))
             elif what == "delegation":                        # (1.4.0) the primary names (or revokes) its standby
                 kept = client_dr.take(self.dir, self.master, loads(msg.data))
                 if kept:
@@ -501,52 +785,74 @@ class Client:
         if msg.reply and out is not None:                     # (coder 1.5) None: an offer this busy client leaves unanswered
             await msg.respond(out)
 
-    def take_offer(self, o):
+    def take_offer(self, o, broker=None):
         """The broker offers a task to every capable client at once. 'ready' = nothing runs, nothing waits in the
         own queue and no other offer is in hand; the first ready client gets the task. A ready answer holds
-        this client for that offer until the grant, the withdraw, or the end of the offer's time."""
+        this client for that offer until the grant, the withdraw, or the end of the offer's time.
+        (1.12.0) The client is busy as a whole: the offers of EVERY broker meet these same checks (one running task,
+        one queue, one offer in hand, whichever broker it came from); an offer is told apart by its broker and q."""
         if not isinstance(o, dict):
             raise Refused("bad_offer")
         q, tid = str(o.get("q", ""))[:64], str(o.get("task_id", ""))[:64]
+        where = " (broker %s)" % broker[len("tls://"):] if broker and self.multi() else ""
         if slice_of(tid) in barred_read(self.dir):            # (coder 1.6) a barred slice: never answered at all
             self.log("offer", tid, "not answered: its slice", slice_of(tid), "is barred here")
             return None
         w = o.get("window")
         w = min(max(float(w), 0.0), 60.0) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
         busy = self.st["running"] is not None
-        other = bool(self.offer and self.offer["until"] > time.time() and self.offer["q"] != q)
+        other = bool(self.offer and self.offer["until"] > time.time() and
+                     (self.offer["q"] != q or self.offer.get("broker") != broker))
         ready = not busy and not self.st["queue"] and not other and not self.left
         if ready:
-            self.offer = {"q": q, "task_id": tid, "until": time.time() + w + self.a.offer_hold, "granted": False}
+            self.offer = {"q": q, "task_id": tid, "until": time.time() + w + self.a.offer_hold, "granted": False,
+                          "broker": broker}
             self.save()
         elif self.a.ready_only:                               # (coder 1.5) a client that is not free does not answer:
+            if broker and other and not busy and not self.st["queue"]:
+                self.passed.add(broker)                       # (1.12.0) told again when that offer ends with no task
             self.log("offer", tid, "not answered (coder rule: only a free client competes;",   # the broker never
-                     "busy" if busy or self.st["queue"] else "another offer in hand", ")")     # queues it here
+                     "busy" if busy or self.st["queue"] else "another offer in hand", ")" + where)   # queues it here
             return None
         self.log("offer", tid, "answered", "ready" if ready else ("busy" if busy or self.st["queue"] else "not ready (another offer in hand)"))
         return self.sealed("offer_answer", {"re": q, "task_id": tid, "ready": ready, "busy": busy,
                                             "queued": len(self.st["queue"])})
 
-    def take_grant(self, g):
+    def take_grant(self, g, broker=None):
         """The broker gives this client the task of an offer (by 'ready': it answered ready first; by
         'round_robin': nobody was ready and it is this client's turn to queue it). The task follows."""
         if not isinstance(g, dict):
             raise Refused("bad_grant")
         q, tid = str(g.get("q", ""))[:64], str(g.get("task_id", ""))[:64]
-        self.offer = {"q": q, "task_id": tid, "until": time.time() + 60.0, "granted": True}
-        self.log("grant", tid, "by", str(g.get("by", ""))[:16])
+        self.offer = {"q": q, "task_id": tid, "until": time.time() + 60.0, "granted": True, "broker": broker}
+        self.log("grant", tid, "by", str(g.get("by", ""))[:16] + (" (broker %s)" % broker[len("tls://"):]
+                                                                   if broker and self.multi() else ""))
         self.save()
         return {"ok": True}
 
-    def offer_withdrawn(self, wd):
+    def offer_withdrawn(self, wd, broker=None):
         """The offer is over: another client got the task (or the task was withdrawn or held)."""
-        if isinstance(wd, dict) and self.offer and self.offer["q"] == str(wd.get("q", "")):
+        if isinstance(wd, dict) and self.offer and self.offer["q"] == str(wd.get("q", "")) and \
+                self.offer.get("broker") == broker:
             self.log("offer withdrawn", self.offer["task_id"])
             tid = self.offer["task_id"]
             if self.offer["granted"] and ID_OK.match(tid) and tid not in self.st["tasks"] and tid not in self.st["done"]:
                 shutil.rmtree(self.p("spool", tid), ignore_errors=True)   # (validator run 22) the files that came for
             self.offer = None                                            # a grant that ended: they leave at once
             self.save()
+            self.tell_passed()
+
+    def tell_passed(self):
+        """(1.12.0) Free again with no task: the brokers whose offers were left unanswered meanwhile (another broker's
+        offer was in hand) get an announce now, so they offer their held tasks again at once."""
+        urls, self.passed = self.passed, set()
+        ss = [s for s in self.ordered() if s.url in urls]
+        if ss:
+            try:
+                for s in ss:
+                    asyncio.ensure_future(self.announce(s))
+            except RuntimeError:                              # no running loop (a caller outside the client)
+                pass
 
     def old_spool(self):
         """(validator run 22) Files of a task that never came (a grant that ended while this client was stopped):
@@ -575,7 +881,10 @@ class Client:
             except OSError:
                 continue
 
-    def take_task(self, m):
+    def take_task(self, m, broker=None):
+        """A task (after a grant). (1.12.0) Its broker is kept in its record (state.json): every message about it goes
+        back through that broker (route). The same task given again by another broker (the master dispatched it
+        anew there) lives on that broker from now on."""
         env = m.get("task") if isinstance(m, dict) else None
         nonce = env.get("nonce", "") if isinstance(env, dict) else ""
         tid, place, reason = "", 0, ""
@@ -588,6 +897,8 @@ class Client:
                 raise Refused("bad_task")
             if slice_of(tid) in barred_read(self.dir):          # (coder 1.6) dropped here, or told to drop it
                 raise Refused("barred", slice_of(tid))
+            if tid in self.st["done"] or tid == self.st["running"] or tid in self.st["queue"]:
+                self.move_task(tid, broker)
             if tid in self.st["done"]:
                 state = "done"
             elif tid == self.st["running"]:
@@ -623,7 +934,7 @@ class Client:
                     drop_entry(td)                                          # a link leaves as itself
                     raise
                 write_json(self.p("tasks", tid, "task.json"), d)
-                self.st["tasks"][tid] = {"env": env}
+                self.st["tasks"][tid] = dict({"env": env}, **({"broker": broker} if broker else {}))
                 if self.offer and self.offer["task_id"] == tid:             # the granted task is here
                     self.offer = None
                 idle = self.st["running"] is None and not self.st["queue"]
@@ -631,24 +942,49 @@ class Client:
                 state, place = ("started", 0) if idle else ("queued", len(self.st["queue"]))
                 self.save()
                 self.wake.set()
-                self.log("task taken", tid, "needs", ",".join(d["needs"]), "->", state, "place", place, "(own queue: %d)" % len(self.st["queue"]))
+                self.log("task taken", tid, "needs", ",".join(d["needs"]), "->", state, "place", place, "(own queue: %d)" % len(self.st["queue"]),
+                         *(["broker", broker[len("tls://"):]] if broker and self.multi() else []))
         except Refused as r:
             state, reason = "refused", r.code
             self.log("task refused", r.code)
         return self.sealed("task_answer", {"re": nonce, "task_id": tid, "state": state, "place": place,
                                            "reason": reason}, task_id=tid if tid else "")
 
-    def take_chat(self, env):
+    def take_chat(self, env, broker=None):
         """(1.8.0) A master's message (talk, ask, do): any master of the network, checked against its own key. Kept once
-        (chat-in.jsonl) and confirmed at once (the receipt); the client supervisor reads and answers it."""
+        (chat-in.jsonl) and confirmed at once (the receipt); the client supervisor reads and answers it.
+        (1.12.0) The broker it came through is kept: the answer goes back through that broker (its dispatcher knows
+        the message; another would refuse the answer, unknown_re)."""
         pub, signer = client_dr.signer_of(self.dir, self.master, env)
         d = open_env(env, pub, kind="cchat", cid=signer, guard=self.guard, signer=signer, check_seq=False)
         if not isinstance(d, dict) or d.get("to") != self.cid:
             raise Refused("not_for_me")
         if client_chat.take_in(self.dir, signer, d, env.get("issued_at") or now()):
             self.log("chat from master", signer, d.get("kind", "talk"), d["id"])
+        if broker and isinstance(d.get("id"), str):
+            cf = self.st.setdefault("chat_from", {})
+            cf[d["id"]] = {"broker": broker, "at": now()}
+            if len(cf) > CHAT_FROM_MAX:
+                for k in sorted(cf, key=lambda k: cf[k].get("at", 0))[:len(cf) - CHAT_FROM_MAX]:
+                    cf.pop(k, None)
+            self.save()
         self.master_seen()
         return {"ok": True, "got": True}
+
+    def move_task(self, tid, broker):
+        """(1.12.0) A task this client holds came again from another broker: it lives there from now on."""
+        if not broker:
+            return
+        old = self.broker_of(tid)
+        if old == broker:
+            return
+        for rec in (self.st["tasks"].get(tid), self.st["done"].get(tid)):
+            if isinstance(rec, dict):
+                rec["broker"] = broker
+        if old:
+            self.log("task", tid, "given again by the broker", broker[len("tls://"):], "(it came from",
+                     old[len("tls://"):] + "): its messages go there from now on")
+        self.save()
 
     def take_notice(self, env):
         pub, signer = client_dr.signer_of(self.dir, self.master, env)      # (1.4.0) the primary or its delegated standby
@@ -810,10 +1146,12 @@ class Client:
                 except Exception:
                     self.log("error", traceback.format_exc()[-600:])
                 self.st["running"] = None
+                self.keep_broker(tid, self.st["done"].get(tid))     # (1.12.0) the done record keeps the task's broker
                 self.st["tasks"].pop(tid, None)
                 self.st["sessions"].pop(tid, None)
                 self.save()
                 if self.a.ready_only and not self.st["queue"]:
+                    self.passed = set()                        # (1.12.0) every broker is told now
                     await self.announce()                      # (coder 1.5) free again: the broker tries its held tasks
                 else:                                          # now (announce also sends the outbox)
                     await self.flush_outbox()
@@ -992,8 +1330,8 @@ class Client:
             d["fix_repo"] = fr
         exp = result_expiry((self.task_data(tid) or {}).get("expires_at", 0))
         try:
-            res = loads((await self.nc.request(S.up(self.cid, "status"), self.sealed("status", d, task_id=tid, expires_at=exp),
-                                               timeout=5)).data)
+            res = loads((await self.request(tid, S.up(self.cid, "status"), self.sealed("status", d, task_id=tid, expires_at=exp),
+                                            timeout=5)).data)
             ok = bool(res.get("ok"))
         except Exception as e:
             ok = False
@@ -1049,13 +1387,16 @@ class Client:
         results_last = 0
         while True:
             await asyncio.sleep(10)
-            if not self.nc.is_connected:
+            if not any(s.up for s in self.sessions.values()):
                 continue
             t, fresh = now(), self.master_fresh()
             for key, e in list(self.st.setdefault("status_out", {}).items()):
                 if t - e["first"] > STATUS_LIFE:
                     self.st["status_out"].pop(key, None)
                     self.log("status", e["code"], "of", e["task_id"], "never confirmed by the master in a week: no more tries")
+                    continue
+                s = self.route(e["task_id"])                  # (1.12.0) the task's broker: while it is down the status
+                if s is None or not s.up:                     # waits (it goes when that broker is back)
                     continue
                 wait = STATUS_RETRY if (fresh or not e.get("broker")) else STATUS_RETRY_AWAY
                 if t - e.get("last", 0) >= wait:
@@ -1071,7 +1412,7 @@ class Client:
         says whether the broker took it (rc 3: not sent, the supervisor sends it again)."""
         exp = result_expiry((self.task_data(tid) or {}).get("expires_at", 0))
         try:
-            res = loads((await self.nc.request(S.up(self.cid, "status"), self.sealed(
+            res = loads((await self.request(tid, S.up(self.cid, "status"), self.sealed(
                 "status", {"task_id": tid, "state": code}, task_id=tid, expires_at=exp), timeout=5)).data)
         except Exception as e:
             self.status_keep(tid, code, False)                     # (1.6.7) kept: the client sends it again by itself
@@ -1131,18 +1472,29 @@ class Client:
         m = client_chat.new_out(self.dir, req.get("text"), tid, re_id)
         if tid and self.phase_of(tid)[0] == "unknown" and tid not in self.st["done"]:
             raise Refused("not_your_slice", "this client does not hold %s" % tid)
-        if not self.nc or not self.nc.is_connected:
-            return {"ok": False, "rc": 3, "msg": "NOT SENT: no connection to the broker now; send it again"}
+        s = self.chat_route(tid, re_id)
+        if s is None or not s.up:
+            return {"ok": False, "rc": 3, "msg": "NOT SENT: no connection to the broker%s now; send it again" % (
+                " " + s.host if s is not None and self.multi() else "")}
         try:
-            res = loads((await self.nc.request(S.up(self.cid, "chat"), self.sealed(
-                "chat", {"type": "say", "id": m["id"], "text": m["text"], "re": re_id}, task_id=tid), timeout=6)).data)
+            res = loads((await self.request(tid, S.up(self.cid, "chat"), self.sealed(
+                "chat", {"type": "say", "id": m["id"], "text": m["text"], "re": re_id}, task_id=tid), timeout=6, s=s)).data)
         except Exception as e:
             return {"ok": False, "rc": 3, "msg": "NOT SENT: the broker did not answer (%s); send it again" % type(e).__name__}
         if not res.get("ok"):
             raise Refused(str(res.get("code") or "refused")[:40], "the broker refused it")
         client_chat.sent(self.dir, m)
-        self.log("chat to the masters", m["id"], "on", tid or "-", "re", re_id or "-")
+        self.log("chat to the masters", m["id"], "on", tid or "-", "re", (re_id or "-") + self.at(s))
         return {"ok": True, "msg": "sent to the masters through the broker: %s" % m["id"]}
+
+    def chat_route(self, tid, re_id):
+        """(1.12.0, decision D) The broker of a chat message: an answer goes back through the broker the master's
+        message came from; a question about a slice through the broker of that task; else the first broker up."""
+        if re_id:
+            b = (self.st.get("chat_from", {}).get(re_id) or {}).get("broker")
+            if b:
+                return self.sessions.get(b)
+        return self.route(tid)
 
     async def handle_request(self, req):
         kind, tid = req.get("kind"), str(req.get("task_id", ""))
@@ -1223,6 +1575,7 @@ class Client:
         result = make_result(tid, task["task_hash"], outcome, [], [], fix_repo=fix_repo, note=note)
         self.st["outbox"][key] = result
         d = self.st["done"].setdefault(tid, {"at": now(), "outcome": outcome, "task_expires_at": task["expires_at"]})
+        self.keep_broker(tid, d)                                        # (1.12.0) the result goes to the task's broker
         if follow:
             d["followups"] = d.get("followups", 0) + 1
             d["outcome"] = outcome                                      # (1.2.2) the last result counts, as at the master
@@ -1334,7 +1687,7 @@ class Client:
         assert state in STATUS_STATES
         for i in range(tries):
             try:
-                res = loads((await self.nc.request(S.up(self.cid, "status"), self.sealed("status", {
+                res = loads((await self.request(tid, S.up(self.cid, "status"), self.sealed("status", {
                     "task_id": tid, "state": state}, task_id=tid, expires_at=result_expiry(task["expires_at"])),
                     timeout=5)).data)
                 if res.get("ok"):
@@ -1490,10 +1843,18 @@ class Client:
     async def _flush_outbox(self):
         for key, result in list(self.st["outbox"].items()):               # every try is a NEW signed envelope
             tid = result["task_id"]                                        # (key: the task id, or TASK~x for a later result)
+            s = self.route(tid)                                            # (1.12.0) through the task's broker only: while
+            if s is None or not s.up:                                      # it is down the result waits here (kept in
+                if key not in self.outbox_said:                            # the outbox, sent when it is back)
+                    self.outbox_said.add(key)
+                    self.log("result of", tid, "waits: its broker", s.host if s else self.broker_of(tid) or "-",
+                             "is not connected" if s else "is not in the list")
+                continue
+            self.outbox_said.discard(key)
             try:                                                           # that lives as long as its task (18.6 step 7)
                 exp = result_expiry((self.st["done"].get(tid) or {}).get("task_expires_at", 0))
-                res = loads((await self.nc.request(S.up(self.cid, "result"), self.sealed("result", result, task_id=tid,
-                                                                                         expires_at=exp), timeout=5)).data)
+                res = loads((await self.request(tid, S.up(self.cid, "result"), self.sealed("result", result, task_id=tid,
+                                                                                         expires_at=exp), timeout=5, s=s)).data)
                 if res.get("ok") and key in self.st["outbox"]:
                     del self.st["outbox"][key]
                     self.keep_sent(key, result)
@@ -1525,7 +1886,7 @@ class Client:
             req = {"request_id": rid, "data": {"method": method, "path": path,
                    "headers": {k: hdr[k] for k in ("content-type", "authorization", "cookie", "accept") if k in hdr},
                    "body_b64": b64e(body)}}
-            m = await self.nc.request(S.sess(self.cid, tid), self.sealed("sess", req, task_id=tid), timeout=30)
+            m = await self.request(tid, S.sess(self.cid, tid), self.sealed("sess", req, task_id=tid), timeout=30)
             rep = loads(m.data)
             if rep.get("request_id") != rid or "data" not in rep:
                 err = rep.get("error") if rep.get("request_id") == rid else None   # the instance's own refusal code
@@ -1698,9 +2059,19 @@ def health(sd, t=None):
     else:
         since = st.get("down_since") if isinstance(st.get("down_since"), int) else st.get("started")
         broker_down = isinstance(since, int) and t - since >= BROKER_DOWN_S
-    return {"client_running": running, "connected": connected, "registered": registered,
-            "last_alive_ago_s": (t - la) if la is not None else None,
-            "master_down": ref is not None and t - ref >= MASTER_DOWN_S, "broker_down": broker_down}
+    out = {"client_running": running, "connected": connected, "registered": registered,
+           "last_alive_ago_s": (t - la) if la is not None else None,
+           "master_down": ref is not None and t - ref >= MASTER_DOWN_S, "broker_down": broker_down}
+    bs = st.get("brokers")
+    if running and isinstance(bs, dict) and len(bs) > 1:     # (1.12.0) several brokers: each one too (one alone: as before)
+        out["brokers"] = {}
+        for u, b in bs.items():
+            b = b if isinstance(b, dict) else {}
+            ok = b.get("connected") is True and b.get("registered") is True
+            ds = b.get("down_since") if isinstance(b.get("down_since"), int) else None
+            out["brokers"][u] = {"connected": b.get("connected") is True, "registered": ok,
+                                 "broker_down": False if ok else ds is not None and t - ds >= BROKER_DOWN_S}
+    return out
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

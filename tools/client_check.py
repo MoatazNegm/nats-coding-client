@@ -73,6 +73,13 @@ def main():
         point(st.get("registered"), "registered by its announce (%d announces so far)" % st.get("announces", 0),
               "announce refused: %s" % (st.get("announce_code") or ("no answer; is the dispatcher running?" if st.get("connected")
                                                                      else "not connected (see the line above)")))
+        bs = st.get("brokers") if isinstance(st.get("brokers"), dict) else {}
+        if len(bs) > 1:                                  # (1.12.0) every broker of the list has its own connection
+            for u, b in bs.items():
+                b = b if isinstance(b, dict) else {}
+                print("INFO: broker %s: %s, %s%s" % (u, "connected" if b.get("connected") else "NOT connected",
+                                                     "registered" if b.get("registered") else "NOT registered",
+                                                     " (%s)" % b["error"] if b.get("error") else ""))
         print("INFO: in progress: %s; queued: %d; done: %d; results not yet acknowledged: %d" % (
             st.get("running") or "-", len(st.get("queue", [])), len(st.get("done", [])), len(st.get("outbox", []))))
     else:
