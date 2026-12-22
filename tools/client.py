@@ -96,7 +96,10 @@ BROKER_DOWN_S = 5 * 60                       # not connected or not registered t
 STATUS_CODE_RE = re.compile(r"^(claim|ack:reject|drop:ambiguous|exhausted|not_reproducible|claim_timeout|ask:[1-9][0-9]{0,2}"
                             r"|appeal:[a-z][a-z0-9_]{0,31}"
                             r"|done:m[A-Za-z0-9_.-]{1,40}:e[A-Za-z0-9_.-]{1,40}:k[1-9][0-9]{0,8}:s[1-9][0-9]{0,8}"
-                            r"|p:[a-z][a-z0-9_-]{0,23}:m[0-9]{1,2}:e[0-9]{1,2}:[a-z][a-z0-9_-]{0,23}:a[0-9]{1,3})$")
+                            r"|p:[a-z][a-z0-9_-]{0,23}:m[0-9]{1,2}:e[0-9]{1,2}:[a-z][a-z0-9_-]{0,23}:a[0-9]{1,3}"
+                            # (1.7.0) a stage of the work, for the master's stage engine (client_records.STAGE_RE)
+                            r"|st:(?:coder|validator):(?:start|finish):r[0-9]{1,4}:i[0-9]{1,3}:m[A-Za-z0-9_.-]{1,16}"
+                            r":e[A-Za-z0-9_.-]{1,12}(?::o[a-z][a-z0-9_]{0,15})?)$")
 SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
 ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a directory of spool/ (as ID_RE: no dot)
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a

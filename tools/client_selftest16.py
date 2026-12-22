@@ -530,13 +530,13 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.6.8" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version 1.7.0" in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.6.8" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.7.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
          "version 1.6.5 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
@@ -587,6 +587,58 @@ def test_wake(d):
          "25 to 30 minutes (the p: status), and no more once its result is written")
 
 
+def test_stages(d):
+    """(1.7.0) the work's stages: each start and finish kept and turned into the status st:... for the master's stage
+    engine; the next step by script: the validator after the coder, the coder again one ladder step up after a failed
+    validation, hand over after a passed one, exhausted past the top."""
+    import contextlib, io
+    sd = os.path.join(d, "stages")
+    os.makedirs(sd)
+    old = os.environ.get("QNX_LADDER")
+    os.environ["QNX_LADDER"] = "cheap:low,high"
+    def rec(*args):
+        o = io.StringIO()
+        with contextlib.redirect_stdout(o):
+            cr.main(list(args) + ["--state-dir", sd])
+        return json.loads(o.getvalue().strip().splitlines()[-1])
+    S = "s-abcd1234"
+    st = lambda role, ev, it, **k: rec("stage", "--slice", S + "-r1", "--round", "1", "--role", role, "--ev", ev, "--model",
+                                       "cheap", "--effort", k.get("effort", "low"), "--iter", str(it),
+                                       *(["--outcome", k["o"]] if "o" in k else []))
+    n0 = rec("next", "--slice", S)
+    a1 = st("coder", "start", 1)
+    st("coder", "finish", 1)
+    n1 = rec("next", "--slice", S)
+    no = rec("stage", "--slice", S, "--round", "1", "--role", "validator", "--ev", "finish", "--model", "cheap", "--effort",
+             "low", "--iter", "1")
+    st("validator", "finish", 1, o="wrong_output")
+    n2 = rec("next", "--slice", S)
+    st("coder", "start", 2, effort="high")
+    st("coder", "finish", 2, effort="high")
+    st("validator", "finish", 2, effort="high", o="crash")
+    n3 = rec("next", "--slice", S)
+    long = cl_code = None
+    try:
+        cl_code = cr.stage_code("validator", "finish", 1234, 123, "m" * 16, "e" * 12, "a" * 30)
+    except q.Refused as r:
+        long = r.code
+    ok_status = bool(c.STATUS_CODE_RE.match(a1["status_code"]))
+    step(n0["do"] == "coder" and n0["model"] == "cheap" and n0["effort"] == "low" and a1["status_code"] ==
+         "st:coder:start:r1:i1:mcheap:elow" and ok_status and n1["do"] == "validator" and no.get("code") == "missing_outcome"
+         and n2["do"] == "coder" and n2["effort"] == "high" and n2["iter"] == 2 and n3["do"] == "exhausted" and
+         (long or len(cl_code) <= 64),
+         "(1.7.0) stages: each start and finish becomes the status st:... (at most 64 characters); the next step by "
+         "script: the validator, then the coder again one ladder step up, exhausted past the top")
+    st("coder", "start", 3, effort="high")
+    st("coder", "finish", 3, effort="high")
+    st("validator", "finish", 3, effort="high", o="pass")
+    step(rec("next", "--slice", S)["do"] == "hand_over", "(1.7.0) a passed validation: hand over")
+    if old is None:
+        os.environ.pop("QNX_LADDER", None)
+    else:
+        os.environ["QNX_LADDER"] = old
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dir", required=True)
@@ -601,6 +653,7 @@ def main():
         test_done(d)
         test_app(d)
         test_wake(d)
+        test_stages(d)
     except Exception as e:
         import traceback
         traceback.print_exc()

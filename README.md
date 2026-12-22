@@ -321,6 +321,15 @@ ends with no result. The master then offers the slice to other clients, never to
   master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
   too. Nothing to set up on the client.
 
+## Stages by script (1.7.0, master 1.9.0)
+
+- `./app.sh next T`: the next step of the work by the records and the ladder (`QNX_LADDER="MODEL:EFFORT,EFFORT;..."`,
+  cheapest first): `coder`, `coder_fix` (3 or fewer non-critical bugs: the same coder fixes them), `validator`,
+  `hand_over`, `exhausted`, `wait`, with the model, effort and step.
+- `./app.sh stage T --role coder|validator --ev start|finish --model M --effort E --iter K [--outcome O]`: kept in
+  the records and sent to the master as the status `st:<role>:<ev>:r<round>:i<iter>:m<model>:e<effort>[:o<outcome>]`
+  (at most 64 characters); the master's stage engine logs every start and finish with its model and effort.
+
 ## A network of masters (1.6.8, broker 1.6.0, master 1.8.0)
 
 - The client follows every master of the network: besides the primary (its key file) and the standby (a delegation

@@ -142,6 +142,13 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 
 ## 4. The work (§7)
 
+**(1.7.0) A script decides the next step, and every stage is reported.** Ask `./app.sh next T` what comes next
+(`coder`, `coder_fix`, `validator`, `hand_over`, `exhausted`, `wait`), with the model and effort of its ladder step
+(`QNX_LADDER`, cheapest first), instead of working it out yourself. At every start and every finish of the coder and
+the validator run `./app.sh stage T --role coder|validator --ev start|finish --model M --effort E --iter K` (the
+validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bugs, or the bug's cause, such as
+`crash`): it is kept here and sent to the master, whose stage engine logs it. The steps below are what `next` follows.
+
 1. Read `TASK.md` at the top of `REPO`. Unclear? Ask (section 6).
 2. `./app.sh records attempt --slice S --round N --model M --effort E --step K`, then start the **coder** (card
    `coder.md`) in `REPO` at that model and effort.

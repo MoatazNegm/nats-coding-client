@@ -25,6 +25,14 @@ prints ONE line of JSON ({"ok": false, "code": ...} and exit code 2 when it is r
                                          done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS> (k = thousands of tokens,
                                          rounded up, >= 1; s >= 1; at most 64 characters). --out writes
                                          {"model", "effort", "ktokens", "seconds"} whole (the task's done.json)
+  stage --slice ID --round N --role coder|validator --ev start|finish --model M --effort E --iter K [--outcome O]
+                                         (1.7.0) one stage of the work starts or finishes: kept here and printed as
+                                         the status code st:... that `./app.sh stage` sends to the master (its stage
+                                         engine logs every start and finish with the model and effort)
+  next --slice ID                        (1.7.0) the next step by the records and the ladder (QNX_LADDER, as on the
+                                         master): {"do": coder|coder_fix|validator|hand_over|exhausted|wait, "step",
+                                         "model", "effort", "iter"}; a failed validation: a new coder, one ladder step
+                                         up; outcome minor (3 or fewer non-critical bugs): the same coder fixes them
   event --kind KIND --slice ID [--code C] [--note TEXT]   any other supervisor step (note: at most 200 characters,
                                          one line, local only)
   query --sql "SELECT ..."               read-only (the file is opened mode=ro); one SELECT or WITH statement only
@@ -53,6 +61,54 @@ SEEN = ("new", "failed", "exhausted", "barred", "working")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 DONE_RE = re.compile(r"^done:m([A-Za-z0-9_.-]{1,40}):e([A-Za-z0-9_.-]{1,40}):k([1-9][0-9]{0,8}):s([1-9][0-9]{0,8})$")
 DONE_FIELDS = ("model", "effort", "ktokens", "seconds")
+STAGE_RE = re.compile(r"^st:(coder|validator):(start|finish):r([0-9]{1,4}):i([0-9]{1,3}):m([A-Za-z0-9_.-]{1,16})"
+                      r":e([A-Za-z0-9_.-]{1,12})(?::o([a-z][a-z0-9_]{0,15}))?$")
+
+
+def ladder():
+    """(1.7.0) [(model, effort)] from QNX_LADDER="MODEL:EFFORT,EFFORT;MODEL:...", cheapest first."""
+    out = []
+    for part in [p for p in os.environ.get("QNX_LADDER", "").split(";") if p.strip()]:
+        m, _, es = part.partition(":")
+        for e in [x for x in es.split(",") if x.strip()] or ["medium"]:
+            out.append((m.strip(), e.strip()))
+    return out or [("default", "medium"), ("default", "high")]
+
+
+def stage_code(role, ev, rnd, it, model, effort, outcome=None):
+    c = "st:%s:%s:r%d:i%d:m%s:e%s" % (role, ev, rnd, it, model[:16], effort[:12])
+    if outcome:                                      # every status code is at most 64 characters (CODE_RE)
+        o = re.sub(r"[^a-z0-9_]", "_", outcome.lower())[:max(1, min(16, 64 - len(c) - 2))]
+        c += ":o" + (o if o[0].isalpha() else "x" + o[1:])
+    if len(c) > 64 or not STAGE_RE.match(c):
+        raise Refused("bad_stage", "role coder|validator, ev start|finish, model and effort [A-Za-z0-9_.-], outcome [a-z0-9_]")
+    return c
+
+
+def next_step(db, slc):
+    """(1.7.0) the next step of the slice by its stage records: the coder first; a coder that finished: the validator;
+    a validation that passed: hand over; one that failed: the coder again one ladder step up; past the top: exhausted."""
+    rows = db.execute("SELECT code, note FROM events WHERE slice=? AND kind='stage' ORDER BY id", (slc,)).fetchall()
+    L = ladder()
+    fails = db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='validator:finish' AND "
+                       "COALESCE(note,'') NOT IN ('', 'pass', 'minor')", (slc,)).fetchone()[0]
+    step = fails + 1
+    it = 1 + db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='coder:start'", (slc,)).fetchone()[0]
+    last = rows[-1] if rows else None
+    if last and last[0] == "validator:finish" and (last[1] or "") == "pass":
+        return {"ok": True, "slice": slc, "do": "hand_over"}
+    if last and last[0] == "validator:finish" and (last[1] or "") == "minor":   # 3 or fewer non-critical bugs: the same
+        m, e = L[min(step, len(L)) - 1]                                         # coder fixes them, at the same step
+        return {"ok": True, "slice": slc, "do": "coder_fix", "step": step, "model": m, "effort": e, "iter": it - 1}
+    if last and last[0] == "coder:finish":
+        m, e = L[min(step, len(L)) - 1]
+        return {"ok": True, "slice": slc, "do": "validator", "step": step, "model": m, "effort": e, "iter": it - 1}
+    if last and last[0].endswith(":start"):
+        return {"ok": True, "slice": slc, "do": "wait", "running": last[0].split(":")[0]}
+    if step > len(L):
+        return {"ok": True, "slice": slc, "do": "exhausted", "step": step}
+    m, e = L[step - 1]
+    return {"ok": True, "slice": slc, "do": "coder", "step": step, "model": m, "effort": e, "iter": it}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS slices (slice TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, status TEXT NOT NULL,
@@ -411,8 +467,20 @@ def run(a):
                 write_whole(os.path.abspath(a.out), {k: out[k] for k in DONE_FIELDS})
                 out["written"] = os.path.abspath(a.out)
             return out
+        if a.cmd == "next":
+            return next_step(db, slc)
         db.execute("BEGIN IMMEDIATE")
-        if a.cmd == "attempt":
+        if a.cmd == "stage":
+            if a.role not in ("coder", "validator") or a.ev not in ("start", "finish"):
+                raise Refused("bad_stage", "--role coder|validator --ev start|finish")
+            if a.role == "validator" and a.ev == "finish" and not a.outcome:
+                raise Refused("missing_outcome", "a validator's finish needs --outcome pass or the bug's cause")
+            sc = stage_code(a.role, a.ev, number(a.round, "round"), number(a.iter, "iter"), token(a.model, "model"),
+                            token(a.effort, "effort"), a.outcome if a.ev == "finish" else None)
+            event(db, "stage", slc, "%s:%s" % (a.role, a.ev), a.outcome if a.ev == "finish" else None)
+            touch(db, slc, "working", last_round=a.round)
+            out = {"ok": True, "slice": slc, "status_code": sc}
+        elif a.cmd == "attempt":
             vals = (slc, number(a.round, "round"), number(a.step, "step"), code(a.model, "model"), code(a.effort, "effort"))
             db.execute("INSERT INTO attempts(at, slice, round, step, model, effort) VALUES (?, ?, ?, ?, ?, ?)",
                        (int(time.time()),) + vals)
@@ -471,7 +539,7 @@ def run(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["seen", "attempt", "failure", "exhausted", "bar", "done", "event", "query", "usage",
-                                    "totals", "wake"])
+                                    "totals", "wake", "stage", "next"])
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--slice")
     ap.add_argument("--round", type=int)
@@ -485,6 +553,8 @@ def main(argv=None):
     ap.add_argument("--note")
     ap.add_argument("--sql")
     ap.add_argument("--role")
+    ap.add_argument("--ev", help="stage: start or finish")
+    ap.add_argument("--iter", type=int, help="stage: the coder's try number on this round (1, 2 ...)")
     ap.add_argument("--mn", type=int)
     ap.add_argument("--en", type=int)
     ap.add_argument("--tokens", type=int)
@@ -498,6 +568,7 @@ def main(argv=None):
             raise Refused("bad_slice", "--slice ID is required")
         need = {"attempt": ("round", "model", "effort", "step"), "failure": ("step", "model", "effort", "cause"),
                 "done": ("outcome",), "event": ("kind",), "query": ("sql",),
+                "stage": ("round", "role", "ev", "model", "effort", "iter"),
                 "usage": ("round", "role", "model", "effort", "mn", "en", "tokens", "seconds")}.get(a.cmd, ())
         for n in need:
             if getattr(a, n) is None:

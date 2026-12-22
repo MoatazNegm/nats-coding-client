@@ -10,6 +10,8 @@
 #                                  --repo is required for a pass; a fail|blocked|error may leave it out with --note (why).
 #                                  No --outcome: the first result is a pass; a later result keeps the task's outcome (1.2.2)
 #   progress TASK_ID TEXT          (a fixer) one short line about the work; sent now and the answer to the master's ask-progress
+#   stage TASK_ID --role R --ev E --model M --effort E --iter K [--outcome O]   (1.7.0) a stage start or finish, sent to
+#                                  the master's stage engine as the status st:...;  next TASK_ID: the next step by script
 #   status TASK_ID CODE            (1.6, the client supervisor) one signed status code (claim, ack:reject, ask:N, drop:ambiguous,
 #                                  exhausted, appeal:REASON, claim_timeout, p:ROLE:mN:eN:STEP:aN,
 #                                  done:mMODEL:eEFFORT:kKTOKENS:sSECONDS); exit 0 acked, 2 refused, 3 not sent.
@@ -32,7 +34,7 @@ APP_ROLE=client
 APP_NAME=coder-client        # the coder client app (1.6.2); the role stays client for the broker
 APP_STATE="$QNX_STATE_DIR"
 APP_LOGS=("$QNX_STATE_DIR/client.log" "$QNX_STATE_DIR/client.out")
-APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT | status TASK_ID CODE | notices [TASK_ID] [--last N] | health | skill-update [--check|--reset] | app-update | records seen|attempt|failure|exhausted|bar|done|event|query|usage|totals ..."
+APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT; a later result without --outcome keeps the task's outcome) | progress TASK_ID TEXT | status TASK_ID CODE | stage TASK_ID ... | next TASK_ID | notices [TASK_ID] [--last N] | health | skill-update [--check|--reset] | app-update | records seen|attempt|failure|exhausted|bar|done|event|query|usage|totals ..."
 role_running() { alive "$QNX_STATE_DIR/client.pid"; }
 role_set_up() { [ -d "$QNX_STATE_DIR" ] && [ -f "$QNX_KEY_FILE" ]; }     # the proof of the connection is the start itself
 . scripts/app-lib.sh
@@ -48,6 +50,16 @@ case "$1" in
     exec "$PY" tools/client.py "$@" --state-dir "$QNX_STATE_DIR" ;;
   skill-update) shift; exec scripts/skill-update.sh client-supervisor "$QNX_STATE_DIR" "$@" ;;   # (1.6.1) daily, by the supervisor
   app-update) exec scripts/app-update.sh client-supervisor "$QNX_STATE_DIR" ;;                    # (1.6.2) daily, and on an update notice
+  stage)     # (1.7.0) TASK_ID --role coder|validator --ev start|finish --model M --effort E --iter K [--outcome O]:
+             # kept in the records and sent to the master as the status st:... (its stage engine logs it)
+    [ -n "$2" ] || { echo "FAIL: stage needs a task id"; exit 2; }
+    tid="$2"; shift 2
+    out="$("$PY" tools/client_records.py stage --slice "$tid" --round "${tid##*-r}" "$@" --state-dir "$QNX_STATE_DIR")" || { echo "$out"; exit 2; }
+    sc="$(printf '%s' "$out" | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["status_code"])')"
+    exec "$PY" tools/client.py status "$tid" "$sc" --state-dir "$QNX_STATE_DIR" ;;
+  next)      # (1.7.0) TASK_ID: the next step of the work by the records and the ladder (coder, validator, hand_over, exhausted)
+    [ -n "$2" ] || { echo "FAIL: next needs a task id"; exit 2; }
+    exec "$PY" tools/client_records.py next --slice "$2" --state-dir "$QNX_STATE_DIR" ;;
   records)   # (1.6) the client supervisor's records, keyed by slice ID
     shift; exec "$PY" tools/client_records.py "$@" --state-dir "$QNX_STATE_DIR" ;;
   connect-test)   # one connection with the key file (default: this client's), then closed: says whether the broker accepts the key
