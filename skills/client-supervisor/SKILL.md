@@ -309,8 +309,8 @@ Rules: `MANAGER.md` beside this file. The helpers folder is `helpers/` in your s
 ## 9. The list of brokers (1.12.0): see it, add a broker
 
 The client program connects to every broker of its list at the same time: the key file's broker (always, first), then
-the shared list in the PRIVATE repo `MoatazNegm/qnx-broker-list` (file `brokers.json`, branch `main`; at most 9
-brokers in all). It reads the repo at its start and every 5 minutes and keeps the last good copy when GitHub cannot be
+the shared list in the PRIVATE repo `MoatazNegm/qnx-broker-list` (file `brokers.json`, branch `main`; at most 8
+there, 9 brokers in all). It reads the repo at its start and every 5 minutes and keeps the last good copy when GitHub cannot be
 read. Every broker has its own dispatcher; the program routes every message itself.
 
 - **See it:** `./app.sh brokers list` (one JSON line): `working` = the list in use here, `repo` = the repo's copy (or
@@ -323,8 +323,8 @@ read. Every broker has its own dispatcher; the program routes every message itse
   `./app.sh brokers list`: the broker under `connections`; `registered` becomes true once that broker's master has
   sent your key in its key list (not yet: nothing to do, the client tries again by itself). Name it in your next line
   to your operator.
-- Exit 2 (refused, nothing changed): `bad_url` (it must be `tls://HOST:PORT`), `duplicate` (listed already: nothing to
-  do), `list_full` (9 brokers: ask your operator which one goes). Exit 3 (not done): GitHub not reached, or the token
+- Exit 2 (refused, nothing changed): `bad_url` (it must be `tls://HOST:PORT`), `duplicate` (listed already, in any spelling:
+  nothing to do), `list_full` (8 in the repo: ask your operator which one goes). Exit 3 (not done): GitHub not reached, or the token
   may not change the repo (`token_refused`, `not_found`: the list repo is private and only the owner's token may write
   it): tell your operator once, with the address; never retry in a loop.
 - **Remove a broker** only when its owner or your operator says it is gone for good:

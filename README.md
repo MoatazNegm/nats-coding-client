@@ -333,7 +333,17 @@ without `net`, its own tenant with the same master keys) with its OWN dispatcher
 
 - **All brokers at once.** The client holds one live connection to EVERY broker of its list and listens on all of them.
   The list: the key file's `broker_url` first (alone when the list is empty or cannot be read), then the shared list,
-  at most 9 brokers in all.
+  at most 9 brokers in all (the repo's list holds at most 8; entries over the bound in a list edited by hand are not
+  used and are logged, and `brokers list` names them under `left_out`).
+- **One broker, one entry.** An address is taken in one spelling: the host in lower case, without a trailing dot, the
+  port without leading zeros (`tls://LOCALHOST.:04222` is `tls://localhost:4222`), so the same broker written two
+  ways is one entry (also for `brokers add`: `duplicate`; `brokers remove` takes any spelling). An entry that is the
+  same broker under another name (an IP address for its name, a DNS alias) is found after connecting: its NATS server
+  id is the one of another entry's live connection. Then it is closed and parked, not connected twice. The broker keeps
+  one connection per key and closes the older one, so two connections would close each other for ever. The log says
+  once `... is the same broker as ... not connected twice`, and `status.json` gives that as its `error`. It stays
+  parked while the other entry is in the list; a task taken through it goes through the other's connection. Which of
+  the two stays depends on which connects first. Expect one or two `client.duplicate` events at the start, then none.
 - **The shared list** is a file in a PRIVATE GitHub repo, read through the GitHub contents API at the start and every
   `QNX_BROKER_LIST_EVERY` seconds (default 300): `QNX_BROKER_LIST_REPO` (default `MoatazNegm/qnx-broker-list`),
   `QNX_BROKER_LIST_PATH` (default `brokers.json`), `QNX_BROKER_LIST_REF` (default `main`), `QNX_GIT_API` (default
@@ -355,17 +365,26 @@ without `net`, its own tenant with the same master keys) with its OWN dispatcher
 - **Safety.** Every broker must show a certificate of the authority the key file pins, with its own name; nothing is
   sent before the TLS handshake (a broker's key challenge is signed only inside it). A wrong or hostile entry is only a
   connection that fails ("not reached: CERTIFICATE_VERIFY_FAILED"), retried with a back-off, never in the way of the
-  others. The list is bounded (9).
+  others. The list is bounded (9 in all, 8 in the repo).
 - **Each connection** has its own reconnect (the NATS client's own tries, about one a second for a minute, then a
   back-off of 2 s doubling up to 60 s), its own error / disconnect / reconnect callbacks, its own subscription to
   `qnx.c.<cid>.down.*` (the client's one handler, told the broker), its own announce every `QNX_ANNOUNCE_INTERVAL` and
   its own registered flag. A broker that refuses this key (its tenant does not list it yet) is closed and tried again
-  every minute; only when EVERY broker refuses it does the client stop (`key_refused`), as it did with one. The start
-  fails (exit 4) only when no broker of the list can be connected.
+  every minute; only when EVERY broker refuses it does the client stop (`key_refused`, exit 4), as it did with one.
+  The same check runs on both paths: when a live connection is refused (`Authorization Violation` 3 times in a row)
+  and when the session opens the connection again after the NATS client's own tries are used up (3 refusals in a row,
+  2 s apart). So one broker alone that is away for longer than a minute and then refuses the key stops the client, as
+  1.11 did. An entry parked as the same broker as another does not count. The start fails (exit 4) only when no broker
+  of the list can be connected.
 - **Busy as a whole** (decision B): one running task, one queue and one offer in hand for ALL brokers. While a task of
   broker X is in hand (or X's offer is answered ready) no other broker's offer is answered, so that broker holds its
   task. When the offer in hand ends with no task, the brokers passed over meanwhile get an announce at once; when a task
-  ends, every broker does.
+  ends, every broker does. With several brokers, a `grant` that is not for the offer in hand (another `q`, or the same
+  `q` from another broker) is refused (`{ok: false, code: not_ready}`; logged `grant ... refused: not for the offer in
+  hand`) while a task runs or waits here, or another offer is in hand. A late grant of one broker would otherwise queue
+  a second task beside another broker's. That dispatcher counts the grant as unanswered and offers the task again; the
+  client is registered there again by its next announce. A `round_robin` grant with `QNX_READY_ONLY=0` (the old
+  "queue it" rule) and a grant to a free client are taken. One broker alone takes every grant, as 1.11 did.
 - **A task stays on its broker** (decision A): the broker a task came from is kept in its record in `state.json`
   (restart-safe) and every message about it (claim and every status, progress, `files_received`, the result and a
   later result, the session bridge) goes through THAT broker. While it is down the message waits (`./app.sh status`
@@ -396,7 +415,7 @@ without `net`, its own tenant with the same master keys) with its OWN dispatcher
   sha (a change made meanwhile gives a conflict: the file is read again and the change made again on it, so no other
   entry is lost; 5 tries), one commit `brokers: add URL` / `brokers: remove URL`, the file's own form kept (JSON with
   its other keys, or plain lines with their comments). Refused: `bad_url` (BROKER_URL_RE, port 1..65535),
-  `duplicate`, `not_listed`, `list_full` (9). Then the working copy is renewed and the running client follows within
+  `duplicate` (in any spelling), `not_listed`, `list_full` (8 entries: with the key file's broker 9 in all). Then the working copy is renewed and the running client follows within
   seconds; every other app at its next read.
 - `refresh`: read the repo now and renew the working copy.
 A supervisor adds a broker after it was created with `./app.sh brokers add tls://HOST:PORT`
@@ -404,13 +423,21 @@ A supervisor adds a broker after it was created with `./app.sh brokers add tls:/
 
 Tests: `tools/client_selftest_brokers.py --dir DIR` (part of `./app.sh selftest`). Part A needs no broker: the list,
 the settings and the token's rules, the GitHub contents API against a local fake (refresh, last good copy, add /
-remove with a conflict, the bound), and the routing with a fake connection per broker (busy rule, a task on its
-broker, a broker down, chat, announce to all, health). Part B runs with `--server-bin NATS_SERVER --broker-tools
+remove with a conflict, the bound, the spellings of one broker), the routing with a fake connection per broker (busy
+rule, a task on its broker, a broker down, chat, announce to all, health), and the fixes after the review: a grant
+that is not for the offer in hand, the one "every broker refuses" check driven through the real `session_loop`, and an
+entry parked as the same broker. Part B runs with `--server-bin NATS_SERVER --broker-tools
 BROKER_APP/tools` (or `QNX_TEST_SERVER_BIN` / `QNX_TEST_BROKER_TOOLS` for `./app.sh selftest`): THREE local standalone
 brokers under one authority and a hostile TLS endpoint, the test as master on each, a real client: offers from two
 brokers, the busy rule, a task on its broker, a broker down and back, the list re-read from the fake GitHub,
-`./app.sh brokers add / remove`, a chat answer back through its broker, leave to every broker, and a client with one
-broker alone (as before). In a throwaway
+`./app.sh brokers add / remove`, a chat answer back through its broker, and leave to every broker. Then:
+- one broker alone, as before;
+- one broker written three ways (localhost, 127.0.0.1, LOCALHOST): no loop of `client.duplicate`;
+- one broker alone with its key removed while connected, and again while it is out of reach for longer than the NATS
+  client's tries (lowered with `QNX_TEST_RECONNECT_TRIES=2` and a TCP relay in front of the broker, the reviewer's
+  run C3): exit 4 both times;
+- one broker refusing the key while two accept, then all three refusing: exit 4.
+The steps for one broker alone check only what 1.11 shows too, and they pass with the 1.11 `client.py`. In a throwaway
 container (the client image has git and the python libraries; the nats-server binary from the broker image):
 `docker run --rm -v <client clone>:/src:ro -v <broker clone>:/broker:ro -v <dir with nats-server>:/opt/testbin:ro
 -e QNX_PYLIB=/opt/qnx/pylib --entrypoint bash coder-client-mc:1.11.0 -c 'cp -a /src /tmp/c && cd /tmp/c && python3
