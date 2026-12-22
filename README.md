@@ -1,4 +1,4 @@
-# coder-client: the coder client app (1.6.2, from the qnx-client app 1.4)
+# coder-client: the coder client app (1.12.0, from the qnx-client app 1.4)
 
 A client connects to the broker with the key file it got from the user, pins the broker's certificate authority
 and the master's public key (both are inside the key file), announces its coded capabilities and repeats the
@@ -141,7 +141,8 @@ then `./app.sh keylist send`. For a lab client the master makes a throwaway key 
 | `progress TASK_ID TEXT` | (1.2.0, a fixer) one short line about the work: sent at once and kept as the answer to the master's `ask-progress` |
 | `status TASK_ID CODE` | (1.6.0, the client supervisor) one signed status code of the agreed forms; exit 0 = acknowledged by the broker, 2 = refused (`bad_status_code`, or by the broker), 3 = not sent (the client does not run, or the broker did not answer: send it again) |
 | `notices [TASK_ID] [--last N]` | (1.6.0) the master's notices this client accepted, decoded data only, one JSON line each (a session's passwords are not printed) |
-| `health` | (1.6.0) one JSON line: `client_running`, `connected`, `registered`, `last_alive_ago_s`, `master_down`, `broker_down` (null when the client does not run) |
+| `health` | (1.6.0) one JSON line: `client_running`, `connected`, `registered`, `last_alive_ago_s`, `master_down`, `broker_down` (null when the client does not run); (1.12.0) with several brokers also `brokers` (each one), and `broker_down` only when NO broker is up and registered |
+| `brokers list\|add tls://HOST:PORT\|remove tls://HOST:PORT\|refresh` | (1.12.0) the list of brokers this client connects to, all at once: see "Independent brokers (1.12.0)" |
 | `records seen\|attempt\|failure\|exhausted\|bar\|done\|event\|query\|usage\|totals ...` | (1.6.0) the client supervisor's records keyed by slice ID: one JSON line each (`tools/client_records.py --help`); `usage` one subagent run's tokens and seconds, `totals` the slice's done stats and its `done:` code |
 
 ### A fixer behind the client (apps 1.2.0)
@@ -166,7 +167,9 @@ master compares only outcome, steps and findings between two results of one task
 announces; 1.6: `started`, `down_since`), `seq.json` (sequence numbers never go back), `tasks/<id>/` (task.json,
 files/, result.json; 1.6: `sent-result.json`, `received.json`, `go.json`, `done.json`), `receipts/`, (1.6) `notices/`,
 `master_seen.json`, `barred.json`, `records.sqlite`, `client.log` (connect, announce answer, task taken / started /
-done, reconnect), `app.log`.
+done, reconnect), `app.log`; (1.12.0) `brokers.json` (the working copy of the broker list), in `state.json` the broker
+of every task (`tasks.<id>.broker`, `done.<id>.broker`) and of the masters' chat messages (`chat_from`), in
+`status.json` `brokers` (each broker connected / registered).
 A task cut off by a restart runs again first; a finished task is never run twice.
 
 `status.json` is what the RUNNING client wrote last (`pid`, `written` = the clock of that write). Every run writes
@@ -255,7 +258,8 @@ revokes) and then takes tasks and notices the standby signs. Without a valid not
 ## Tests
 
 Self-test: `./app.sh selftest` (1.6: `tools/client_selftest16.py`, and `tools/client_selftest_gate.py` for the go-ahead
-gate: a real client with the gate as its runner, short times, about 20 s). Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.
+gate: a real client with the gate as its runner, short times, about 20 s; 1.12.0: `tools/client_selftest_brokers.py`,
+see "Independent brokers (1.12.0)"). Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.
 
 ## The supervisor's skill update (1.6.1)
 
@@ -321,19 +325,96 @@ ends with no result. The master then offers the slice to other clients, never to
   master's signed request or from the broker's owner. A valid note still wins, and a note that revokes the standby
   too. Nothing to set up on the client.
 
-## Brokers in turn (1.11.0, broker 1.9.0)
+## Independent brokers (1.12.0)
 
-Each new connection of this client starts at the next broker of the list (round robin; where it starts first differs
-from client to client), so the clients spread over the brokers. A broker that is down is passed by: the client goes on
-through the next one, and the dispatchers move to another broker when the home broker is down (broker 1.9.0). A
-message sent while its broker went down is not delivered; the client sends it again when it gets no answer, as
-before. Nothing to set here.
+Replaces "Brokers in turn" (1.11.0) and "Several brokers" (1.10.0): no more one connection that goes round the
+brokers, no list learned from a dispatcher, no network of brokers. Each broker is a standalone broker (broker 1.9.0
+without `net`, its own tenant with the same master keys) with its OWN dispatcher; there is no link between brokers.
 
-## Several brokers (1.10.0, broker 1.8.0)
+- **All brokers at once.** The client holds one live connection to EVERY broker of its list and listens on all of them.
+  The list: the key file's `broker_url` first (alone when the list is empty or cannot be read), then the shared list,
+  at most 9 brokers in all.
+- **The shared list** is a file in a PRIVATE GitHub repo, read through the GitHub contents API at the start and every
+  `QNX_BROKER_LIST_EVERY` seconds (default 300): `QNX_BROKER_LIST_REPO` (default `MoatazNegm/qnx-broker-list`),
+  `QNX_BROKER_LIST_PATH` (default `brokers.json`), `QNX_BROKER_LIST_REF` (default `main`), `QNX_GIT_API` (default
+  `https://api.github.com`; the token goes only to https or to this node's own loopback). The file is
+  `{"brokers": ["tls://HOST:PORT", ...]}` (or a JSON list), or one `tls://HOST:PORT` per line (`#` comments); a bad
+  entry is left out and logged. Its working copy is `$QNX_STATE_DIR/brokers.json`; when GitHub cannot be read the
+  last good copy stays (logged once with the reason: `no_token`, `token_refused`, `not_found`, `unreachable` ...).
+  A `brokers.json` without `source` (the list a 1.10/1.11 client learned from a dispatcher) is ignored.
+  `QNX_BROKER_LIST_REPO=` (set and empty) turns the repo off; then a hand-made
+  `{"source": "local", "brokers": [...]}` is used as it is.
+- **The token** is the GitHub token the node has already (`QNX_GIT_TOKEN_FILE`, the file of `examples/pr-github.sh`;
+  never printed, never in a URL or a log), or a separate read-only one (`QNX_BROKER_LIST_TOKEN_FILE`). To READ a
+  private repo a classic token needs the scope `repo` (`public_repo`, enough for the pull requests, is NOT) and its
+  user must be a collaborator of the repo; a fine-grained token must belong to the repo's owner with Contents read
+  (write for `add` / `remove`). A token that may not read it is not an error of the client: it runs on the last good
+  copy (or on the key file's broker alone) and logs `token_refused` / `not_found`.
+- **A changed list** takes effect without a restart: within 5 seconds of a change of the working copy a new broker gets
+  its connection, and a removed one is told `leave` and closed. Every change is logged ("broker list changed ...").
+- **Safety.** Every broker must show a certificate of the authority the key file pins, with its own name; nothing is
+  sent before the TLS handshake (a broker's key challenge is signed only inside it). A wrong or hostile entry is only a
+  connection that fails ("not reached: CERTIFICATE_VERIFY_FAILED"), retried with a back-off, never in the way of the
+  others. The list is bounded (9).
+- **Each connection** has its own reconnect (the NATS client's own tries, about one a second for a minute, then a
+  back-off of 2 s doubling up to 60 s), its own error / disconnect / reconnect callbacks, its own subscription to
+  `qnx.c.<cid>.down.*` (the client's one handler, told the broker), its own announce every `QNX_ANNOUNCE_INTERVAL` and
+  its own registered flag. A broker that refuses this key (its tenant does not list it yet) is closed and tried again
+  every minute; only when EVERY broker refuses it does the client stop (`key_refused`), as it did with one. The start
+  fails (exit 4) only when no broker of the list can be connected.
+- **Busy as a whole** (decision B): one running task, one queue and one offer in hand for ALL brokers. While a task of
+  broker X is in hand (or X's offer is answered ready) no other broker's offer is answered, so that broker holds its
+  task. When the offer in hand ends with no task, the brokers passed over meanwhile get an announce at once; when a task
+  ends, every broker does.
+- **A task stays on its broker** (decision A): the broker a task came from is kept in its record in `state.json`
+  (restart-safe) and every message about it (claim and every status, progress, `files_received`, the result and a
+  later result, the session bridge) goes through THAT broker. While it is down the message waits (`./app.sh status`
+  exit 3 and sent again by the client; a result stays in the outbox) and goes when that broker is back; never through
+  another broker (its dispatcher never offered the task). The same task given again by another broker (the master
+  dispatched it anew) lives there from then on. A task taken before 1.12.0 names no broker: the first broker up.
+- **Chat** (decision D): an answer goes back through the broker the master's message came from (another dispatcher
+  refuses it, `unknown_re`); a question about a slice through that task's broker.
+- **Announce and leave** go to every broker, each its own new signed envelope. The standby key and the further masters
+  named in the announce answers: the first broker of the list that names them counts.
+- **status.json / health:** `brokers` names each broker (connected, registered, announces, code, error, down_since);
+  `connected` = any broker, `registered` = any broker connected and registered. `./app.sh health` with several brokers
+  adds `brokers` (each with its own `broker_down`); the overall `broker_down` is true only when NO broker was up and
+  registered for 5 minutes. `./app.sh check` prints one INFO line per broker.
+- **One broker alone** (an empty list): everything as before.
+- **Signing and replay.** One key and one sequence store (`seq.json`) for every connection. The sequence grows over all
+  envelopes of this client, so each dispatcher, which sees a part of them, sees it grow too; each dispatcher keeps its
+  own replay notes; the same envelope never goes to two brokers (announce and leave are signed anew for each). The
+  master's messages (notices, chat) are checked by their nonce, never by a sequence, so they may come through any
+  broker. Nothing changes at the broker. The MASTER must not demand a growing sequence across brokers for the client
+  envelopes the brokers pass on (statuses and results of one client come through several brokers, each in its own
+  time): it checks them by nonce and expiry, or keeps the sequence per broker.
 
-When the brokers of the network are joined (broker 1.8.0), the announce answer names them; the client keeps them
-(`brokers.json` in its state directory) and connects through any of them from its next connection on, its key file's
-broker first in the list. Every broker shows a certificate of the authority the key file pins, so no key file changes.
+`./app.sh brokers ...` (tools/client_brokers.py, one line of JSON; exit 0 done, 2 refused, 3 not done):
+- `list`: the working copy, the repo copy (or why it could not be read), the brokers in use, and each connection when
+  the client runs.
+- `add tls://HOST:PORT` / `remove tls://HOST:PORT`: change the repo's list through the contents API with the file's
+  sha (a change made meanwhile gives a conflict: the file is read again and the change made again on it, so no other
+  entry is lost; 5 tries), one commit `brokers: add URL` / `brokers: remove URL`, the file's own form kept (JSON with
+  its other keys, or plain lines with their comments). Refused: `bad_url` (BROKER_URL_RE, port 1..65535),
+  `duplicate`, `not_listed`, `list_full` (9). Then the working copy is renewed and the running client follows within
+  seconds; every other app at its next read.
+- `refresh`: read the repo now and renew the working copy.
+A supervisor adds a broker after it was created with `./app.sh brokers add tls://HOST:PORT`
+(skills/client-supervisor SKILL.md section 9).
+
+Tests: `tools/client_selftest_brokers.py --dir DIR` (part of `./app.sh selftest`). Part A needs no broker: the list,
+the settings and the token's rules, the GitHub contents API against a local fake (refresh, last good copy, add /
+remove with a conflict, the bound), and the routing with a fake connection per broker (busy rule, a task on its
+broker, a broker down, chat, announce to all, health). Part B runs with `--server-bin NATS_SERVER --broker-tools
+BROKER_APP/tools` (or `QNX_TEST_SERVER_BIN` / `QNX_TEST_BROKER_TOOLS` for `./app.sh selftest`): THREE local standalone
+brokers under one authority and a hostile TLS endpoint, the test as master on each, a real client: offers from two
+brokers, the busy rule, a task on its broker, a broker down and back, the list re-read from the fake GitHub,
+`./app.sh brokers add / remove`, a chat answer back through its broker, leave to every broker, and a client with one
+broker alone (as before). In a throwaway
+container (the client image has git and the python libraries; the nats-server binary from the broker image):
+`docker run --rm -v <client clone>:/src:ro -v <broker clone>:/broker:ro -v <dir with nats-server>:/opt/testbin:ro
+-e QNX_PYLIB=/opt/qnx/pylib --entrypoint bash coder-client-mc:1.11.0 -c 'cp -a /src /tmp/c && cd /tmp/c && python3
+tools/client_selftest_brokers.py --dir /tmp/t --server-bin /opt/testbin/nats-server --broker-tools /broker/tools'`.
 
 ## Talking with the masters (1.8.0, broker 1.7.0, master 1.10.0)
 

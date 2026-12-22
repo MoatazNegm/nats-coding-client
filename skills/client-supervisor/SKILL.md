@@ -6,7 +6,8 @@ description: >
   client validator subagents, climb the escalation ladder on retries, report progress to the master, and
   hand the finished change to the client program, which scans it and opens the pull request. Use this skill when
   this node has a coder task, a notice from the master (go, reject, answered, drop, warn_loop, done_ask), a question about
-  its task, or when asked how its coding work stands. Do NOT use it to install, start or repair the client
+  its task, when asked how its coding work stands, or to see or add a broker of the shared broker list (./app.sh
+  brokers, 1.12.0). Do NOT use it to install, start or repair the client
   program itself (that is the nats-role-client skill in docs/SKILL.md), on the master node (that is the
   master-supervisor skill of nats-coding-master), or to code or review yourself.
 ---
@@ -45,6 +46,11 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   the standby, m3 ...); the client program takes what any of them signs once the broker names it. Your statuses and
   results go through the broker to every master; the notices come from the master that owns your task. Nothing
   changes for you.
+- **Independent brokers** (1.12.0): the client program holds a connection to EVERY broker of its list at once (the key
+  file's broker first, then the shared list, section 9) and takes offers from all of them; it is busy as a whole (one
+  task for all brokers), and each task stays on the broker that sent it (its statuses, result and chat go back there;
+  while that broker is down they wait and go when it is back). Nothing to choose for you: `./app.sh status T CODE`
+  exit 3 means "not sent now, the program sends it again", as before.
 - **One task at a time** (1.6.8): the network lets a client run one coding task at once (its coder and its validator
   count as one) unless the masters' user allows more. A claim beyond it is stopped by the master (`withdraw` with code
   `over_capacity`; the client program stops the gate at once): no failure of yours; the task goes to another client.
@@ -122,8 +128,9 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
    master went down), `report` (a task is in work and the 30-minute `p:` status is due), `daily` (the daily
    update), `chat:N` (1.8.0: a master asked you something or told you to do something, section 6a). It marks them
    seen, so the next wake comes only for something new.
-1. `./app.sh health`. `broker_down` true: tell your operator once "broker unreachable". `master_down` true (no `alive`
-   for 65 minutes): tell your operator once "master down". Keep working either way.
+1. `./app.sh health`. `broker_down` true: tell your operator once "broker unreachable" (1.12.0: with several brokers
+   it means NO broker is up and registered; one broker down alone shows only under `brokers`, section 9).
+   `master_down` true (no `alive` for 65 minutes): tell your operator once "master down". Keep working either way.
 2. A new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
    `./app.sh notices T` for new notices on your task (section 5), and `./app.sh notices _master` for an `update`.
 3. Your helpers (section 8): read each one's last `status.log` line and every new `result.md`. Two missed lines
@@ -271,7 +278,8 @@ about the slice you hold. `./app.sh chat list --open` shows what waits on you (t
 | `claim` with no `go` while the master is down | 6 hours | The gate keeps waiting; the limit ends it as `claim_timeout`. |
 | Your answer after the hand-over | 6 hours (`deadline`) | The client stops the gate (`runner_timeout`). |
 | `go` while the master is down | 6 hours | Keep the task until the limit ends the run. |
-| Broker not connected or not registered | 5 min | Tell your operator once; keep working. |
+| No broker connected and registered (1.12.0: none of the list) | 5 min | Tell your operator once; keep working. |
+| One broker of several not connected (`health` `brokers`) | 1 day | Its tasks' messages wait for it; tell your operator once. |
 | No `alive` | 65 min | Master down: tell your operator once; finish the task, keep the result. |
 | A silent subagent | 20 min | Replace it one step up. |
 
@@ -297,3 +305,33 @@ Rules: `MANAGER.md` beside this file. The helpers folder is `helpers/` in your s
    a new one, one step up. A `request.md` with no `started` after 10 minutes (the wake lists it): the manager is not watching (see
    `helpers/manager.log`); name it in your next report, as a blocked wait.
 6. Never read a helper's other files or its conversation unless you judge it stalled, as for a subagent.
+
+## 9. The list of brokers (1.12.0): see it, add a broker
+
+The client program connects to every broker of its list at the same time: the key file's broker (always, first), then
+the shared list in the PRIVATE repo `MoatazNegm/qnx-broker-list` (file `brokers.json`, branch `main`; at most 9
+brokers in all). It reads the repo at its start and every 5 minutes and keeps the last good copy when GitHub cannot be
+read. Every broker has its own dispatcher; the program routes every message itself.
+
+- **See it:** `./app.sh brokers list` (one JSON line): `working` = the list in use here, `repo` = the repo's copy (or
+  `error`: why it could not be read), `in_use` = the brokers connected to (key file's first), `connections` = each
+  broker `connected` / `registered` while the client runs.
+- **Add a broker after it was created** (its owner or your operator gives you its address, or a master tells you in
+  the chat): `./app.sh brokers add tls://HOST:PORT`. It changes the shared list in the repo (one commit
+  `brokers: add tls://HOST:PORT`, with the file's sha: an entry someone added meanwhile is never lost) and renews the
+  list here; the running client connects to it within seconds, every other app at its next read. Then
+  `./app.sh brokers list`: the broker under `connections`; `registered` becomes true once that broker's master has
+  sent your key in its key list (not yet: nothing to do, the client tries again by itself). Name it in your next line
+  to your operator.
+- Exit 2 (refused, nothing changed): `bad_url` (it must be `tls://HOST:PORT`), `duplicate` (listed already: nothing to
+  do), `list_full` (9 brokers: ask your operator which one goes). Exit 3 (not done): GitHub not reached, or the token
+  may not change the repo (`token_refused`, `not_found`: the list repo is private and only the owner's token may write
+  it): tell your operator once, with the address; never retry in a loop.
+- **Remove a broker** only when its owner or your operator says it is gone for good:
+  `./app.sh brokers remove tls://HOST:PORT` (exit 2 `not_listed`: nothing to do). The client closes that connection;
+  messages of a task that came from it wait until it is back in the list.
+- **The owner changed the repo by hand:** `./app.sh brokers refresh` reads it at once (else it comes within 5 minutes).
+- A wrong address is harmless: every broker must show a certificate of the authority your key file pins, so a wrong
+  or foreign one is only a connection that fails (`connections`: not connected, with its error); remove it.
+- Never edit `brokers.json` in the state folder by hand, and never put a token on a command line (the program reads
+  the token file of `QNX_GIT_TOKEN_FILE` itself and never shows it).
