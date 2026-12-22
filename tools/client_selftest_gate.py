@@ -373,6 +373,19 @@ def test_restart_and_unit(d):
          "config.env.example: QNX_TASK_TIMEOUT=21600 (6 hours), the gate runner and QNX_SUPERVISOR_CMD")
 
 
+def test_device_paths(d):
+    """A path that is (or links to) /dev/null is written into, never renamed over (the guard runs on a link,
+    so a broken guard would only replace the link)."""
+    link = os.path.join(d, "null-link")
+    os.symlink(os.devnull, link)
+    q.write_json(link, {"a": 1})
+    a = os.path.islink(link)
+    cr.write_whole(link, {"a": 1})
+    b = os.path.islink(link)
+    q.write_pid(link)
+    step(a and b and os.path.islink(link), "a write to /dev/null (write_json, records totals --out, pid file) "
+         "leaves the device in place")
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dir", required=True)
@@ -381,7 +394,8 @@ def main():
     os.makedirs(d, mode=0o700)
     try:
         for t in (test_go_handoff_result, test_claim_timeout, test_master_down, test_withdraw, test_giveup,
-                  test_done_stats, test_restart_and_unit):
+                  test_done_stats, test_restart_and_unit,
+                  test_device_paths):
             t(d)
     except Exception as e:
         import traceback

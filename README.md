@@ -11,6 +11,10 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## A device path is never renamed over (1.12.2)
+
+A write to a path that is a device or a pipe (`records totals --out /dev/null`, a state or pid file that links to it) goes into the device; before, the temporary file was renamed over it and `/dev/null` became a plain mode 600 file (`git fetch`: "bad config line 1 in file /dev/null").
+
 ## The coder rules (coder client 1.5.0)
 
 - **Only a free client competes.** The broker offers each task of the coder master to every capable client. This

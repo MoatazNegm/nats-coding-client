@@ -84,7 +84,25 @@ def b64e(b):
 def b64d(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
+def write_special(path, text):
+    """A path that is a device or a pipe (also through a link: /dev/null, /dev/stdout) is never renamed over:
+    the rename would put a plain file in the device's place. The text is written INTO it instead; a block
+    device is refused. False when the path is an ordinary file, a directory or not there."""
+    try:
+        m = os.stat(path).st_mode
+    except OSError:
+        return False
+    if stat.S_ISREG(m) or stat.S_ISDIR(m):
+        return False
+    if stat.S_ISBLK(m):
+        raise OSError("%s is a block device: nothing is written to it" % path)
+    with open(path, "w") as f:
+        f.write(text)
+    return True
+
 def write_json(path, obj, mode=0o600):
+    if write_special(path, json.dumps(obj, indent=1, sort_keys=True)):
+        return
     tmp = "%s.tmp.%d" % (path, os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w") as f:
@@ -114,6 +132,8 @@ def proc_start(pid):
 def write_pid(path):
     """Write the pid file of THIS process: 'NUMBER start=TICKS' (its number and its start time). The second
     word is no number on purpose: a habit like kill $(cat FILE) can then never signal a second process."""
+    if write_special(path, ""):
+        return
     tmp = "%s.tmp.%d" % (path, os.getpid())
     with open(tmp, "w") as f:
         f.write("%d start=%s\n" % (os.getpid(), proc_start(os.getpid())))

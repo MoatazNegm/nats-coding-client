@@ -207,9 +207,7 @@ def totals(db, slc):
 
 def write_whole(path, obj):
     """A file written whole: a .tmp file next to it, then a rename (a reader never sees half of it)."""
-    tmp = path + ".tmp"
-    write_json(tmp, obj)
-    os.replace(tmp, path)
+    write_json(path, obj)   # tmp and rename there; a device path (--out /dev/null) is written into, never replaced
 
 
 # ---------- the database ----------
