@@ -25,9 +25,11 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   things stand (`./app.sh health`, `./app.sh notices T`, `./app.sh records seen --slice S`, `./app.sh records
   totals --slice S`), the brokers (`./app.sh brokers list`). Everything you learn or decide goes into your records
   through a script (`./app.sh records event --slice S --kind info --code CODE --note "..."`; every run:
-  `records usage`; every stage: `./app.sh stage`), so the master's reports read it. The client program's **timed
-  chores** do the daily skill and program update by themselves (and at once after the master's `update` notice),
-  restart the client once no task is held, and put what needs you into **the brief** (the wake lists `brief:N`):
+  `records usage`; every stage: `./app.sh stage`), so your next pass and your operator's reports read it (your
+  records stay on this node; what the master must know goes by a status, a stage report or the chat). Never a
+  secret, key or token in a note, and never the app's code or names. The client program's **timed
+  chores** do the skill and program update by themselves every 2 hours (and at once after the master's `update`
+  notice), take no new task while an update waits, restart the client once no task is held, and put what needs you into **the brief** (the wake lists `brief:N`):
   `./app.sh brief`, do each item's `do`, then `./app.sh brief done --id N`.
 - **Chase the work, always** (1.6.8, the user's rule): your main aim, as every supervisor's in the network, is that
   the work moves. Never leave a stalled helper (coder or validator) without stopping it and starting a new one one
@@ -230,8 +232,8 @@ validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bu
    before the pass (you do not send it yourself here). The gate ends with exit 0; the client program scans the change, opens the pull request on the master's
    temp repo and sends the signed result. Only `pass` hands over a change; any other content ends the task as
    `runner_failed` with nothing published.
-6b. (1.13.0) **`next` says `split`**: the coder failed validation `QNX_SPLIT_AT` times (3) and climbing the ladder did
-   not help. End the subagents and give up with `split` (step 7): the master cuts the slice into smaller slices, each
+6b. (1.13.0) **`next` says `split`**: the coder failed validation `QNX_SPLIT_AT` times (3, or as many times as the
+   ladder has steps when it has fewer) and climbing the ladder did not help. End the subagents and give up with `split` (step 7): the master cuts the slice into smaller slices, each
    coded on its own (one of them may come to you). Asked once per slice: if the master cannot cut it, it may come
    back, and `next` goes on up the ladder.
 7. **Answer the gate: giving up.** Exhausted (step 2 or 4), still unclear after 5 questions (section 6), or (1.6.6)

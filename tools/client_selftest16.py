@@ -620,7 +620,9 @@ def test_stages(d):
     st("coder", "start", 2, effort="high")
     st("coder", "finish", 2, effort="high")
     st("validator", "finish", 2, effort="high", o="crash")
+    os.environ["QNX_SPLIT_AT"] = "0"                   # (1.13.0) off: the ladder alone
     n3 = rec("next", "--slice", S)
+    os.environ.pop("QNX_SPLIT_AT")
     long = cl_code = None
     try:
         cl_code = cr.stage_code("validator", "finish", 1234, 123, "m" * 16, "e" * 12, "a" * 30)
@@ -633,14 +635,12 @@ def test_stages(d):
          (long or len(cl_code) <= 64),
          "(1.7.0) stages: each start and finish becomes the status st:... (at most 64 characters); the next step by "
          "script: the validator, then the coder again one ladder step up, exhausted past the top")
-    os.environ["QNX_SPLIT_AT"] = "2"
-    n4 = rec("next", "--slice", S)
+    n4 = rec("next", "--slice", S)                     # the default QNX_SPLIT_AT (3), a ladder of 2 steps
     rec("event", "--slice", S, "--kind", "giveup", "--code", "split")
     n5 = rec("next", "--slice", S)
-    os.environ.pop("QNX_SPLIT_AT")
     step(n4["do"] == "split" and n4["failed"] == 2 and n5["do"] == "exhausted",
-         "(1.13.0) a higher model did not help (QNX_SPLIT_AT failed validations): ask the master for smaller slices, once "
-         "per slice; asked already: the ladder goes on")
+         "(1.13.0) a higher model did not help (QNX_SPLIT_AT failed validations, or the whole ladder when it is shorter): "
+         "ask the master for smaller slices before giving up, once per slice; asked already: exhausted")
     st("coder", "start", 3, effort="high")
     st("coder", "finish", 3, effort="high")
     st("validator", "finish", 3, effort="high", o="pass")
@@ -798,6 +798,7 @@ def test_chores(d):
     os.makedirs(d, mode=0o700)
     cl = make_client(d, q.Key(q.new_seed()[0]).pub)
     os.environ["QNX_SELF_RESTART"] = "0"
+    auto0 = os.environ.pop("QNX_AUTO_UPDATE", None)                                  # selftest.sh turns it off
     out = ("UPDATED client-supervisor 111111111111..222222222222 files=1 diff=/x/skill.diff\n"
            "APP_UPDATED 333333333333..444444444444\n")
     calls = []
@@ -816,7 +817,9 @@ def test_chores(d):
         b2 = cr.brief_rows(cl.dir)
     finally:
         loop.close()
-        os.environ.pop("QNX_SELF_RESTART", None)
+        os.environ["QNX_SELF_RESTART"] = "0"
+        if auto0 is not None:
+            os.environ["QNX_AUTO_UPDATE"] = auto0
     step(not calls[:0] and len(calls) == 1 and "update" not in ch0 and ch1.get("restart") == "444444444444" and
          not os.path.exists(cl.p("update_needed.json")) and [i["topic"] for i in b1] == ["skill"] and
          "restart" not in ch2 and sorted(i["topic"] for i in b2) == ["restart", "skill"],

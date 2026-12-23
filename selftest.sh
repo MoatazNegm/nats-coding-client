@@ -3,6 +3,7 @@
 # The whole chain end to end (master, broker, two clients) is proven by the container lab: ../lab-up.sh, ../sheets/run_sheets.py.
 cd "$(dirname "$0")" && . scripts/common.sh
 need QNX_HOME
+export QNX_AUTO_UPDATE=0 QNX_SELF_RESTART=0   # (the timed chores) a self-test never updates or restarts the app it tests
 st="$QNX_HOME/selftest-client-$$"
 st16="$QNX_HOME/selftest-client16-$$"
 stg="$QNX_HOME/selftest-clientgate-$$"

@@ -135,7 +135,8 @@ def runner_env_names(text):
     return names
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP_SH = os.path.join(os.path.dirname(HERE), "app.sh")
-CHORE_EVERY, CHORE_FIRST, CHORE_UPDATE_EVERY = 60, 1800, 86400   # (1.14.0) the timed chores
+CHORE_EVERY, CHORE_FIRST = 60, 1800                               # (1.14.0) the timed chores
+CHORE_UPDATE_EVERY = int(os.environ.get("QNX_UPDATE_EVERY") or 7200)   # the user's order: an update check every 2 hours
 CONTAINER_SKIPS = ("read_only", "not_a_checkout", "git_refused")  # a container: the operator updates the host clone
 FIXER_MODES = ("auto", "all", "off")   # which tasks wait for a fixer's result instead of the runner (--fixer, QNX_FIXER)
 
@@ -898,6 +899,9 @@ class Client:
         if exhausted_read(self.dir, slice_of(tid)):           # (1.12.3) exhausted here: never answered, so never
             self.log("offer", tid, "not answered: the records name its slice", slice_of(tid), "exhausted")
             return None                                       # assigned to this client again (records reopen)
+        if (read_json(self.p("chores.json")) or {}).get("restart"):   # (1.14.0) updated: no new task before the restart
+            self.log("offer", tid, "not answered: the client restarts for its update once its tasks are done")
+            return None
         w = o.get("window")
         w = min(max(float(w), 0.0), 60.0) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
         busy = self.st["running"] is not None
@@ -1270,6 +1274,7 @@ class Client:
         due = auto and time.time() - t0 >= CHORE_FIRST and now() - int(ch.get("update") or 0) >= CHORE_UPDATE_EVERY
         if due or (asked and auto):
             ch["update"] = now()
+            write_json(p, ch)                                   # a run that fails is not tried again every minute
             out = await asyncio.to_thread(run or self.app_cmd, ["app-update"])
             for line in out.splitlines():
                 w = line.split()
@@ -1283,8 +1288,11 @@ class Client:
                     cr.brief_add(self.dir, "skill_skipped", w[2], "the skill update was skipped: %s" % " ".join(w[2:]))
                 elif w[0] == "APP_UPDATED" and len(w) >= 2:
                     ch["restart"] = w[1].split("..")[-1][:12]
-                elif w[0] == "APP_SKIPPED" and len(w) >= 2 and w[1] not in CONTAINER_SKIPS:
-                    cr.brief_add(self.dir, "app_skipped", w[1], "the app update was skipped: %s" % " ".join(w[1:]))
+                elif w[0] == "APP_SKIPPED" and len(w) >= 2 and (w[1] not in CONTAINER_SKIPS or asked):
+                    # in a container the operator updates the host clone; after the master's update notice the
+                    # operator must know now: until then this client gets no go-ahead
+                    cr.brief_add(self.dir, "app_skipped", w[1], "the app update was skipped%s: %s" % (
+                        " (the master asked for it: no go-ahead until the update)" if asked else "", " ".join(w[1:])))
             if asked:
                 try:
                     os.replace(self.p("update_needed.json"), self.p("update_needed.done.json"))
@@ -1297,6 +1305,7 @@ class Client:
             if os.environ.get("QNX_SELF_RESTART", "1") != "0":
                 self.log("chores: the app was updated to", new, "and no task is held: restarting")
                 subprocess.Popen(["/bin/sh", "-c", "sleep 3; exec \"$0\" restart", APP_SH], cwd=os.path.dirname(APP_SH),
+                                 env=dict(os.environ, QNX_STATE_DIR=self.dir, QNX_KEY_FILE=os.path.abspath(self.a.key_file)),
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
             else:
@@ -1306,8 +1315,9 @@ class Client:
         return ch
 
     def app_cmd(self, args):
+        env = dict(os.environ, QNX_STATE_DIR=self.dir, QNX_KEY_FILE=os.path.abspath(self.a.key_file))
         r = subprocess.run([APP_SH] + list(args), cwd=os.path.dirname(APP_SH), stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=900)
+                           stderr=subprocess.STDOUT, timeout=900, env=env)
         return r.stdout.decode("utf-8", "replace")
 
     # ---------- the own queue: one task in progress at a time ----------
