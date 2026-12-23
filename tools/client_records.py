@@ -190,12 +190,23 @@ def next_step(db, slc):
     L = ladder()
     fails = db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='validator:finish' AND "
                        "COALESCE(note,'') NOT IN ('', 'pass', 'minor')", (slc,)).fetchone()[0]
+    minors = db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='validator:finish' AND "
+                        "note='minor'", (slc,)).fetchone()[0]
+    fails += minors // max(1, int(os.environ.get("QNX_MINOR_AS_FAIL") or 3))   # (1.14.0) non-critical again and again
     top = db.execute("SELECT MAX(step) FROM failures WHERE slice=?", (slc,)).fetchone()[0] or 0
     step = max(fails, top) + 1                       # (1.12.3) a failure recorded without a stage row counts too
     it = 1 + db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='coder:start'", (slc,)).fetchone()[0]
     last = rows[-1] if rows else None
     if last and last[0] == "validator:finish" and (last[1] or "") == "pass":
         return {"ok": True, "slice": slc, "do": "hand_over"}
+    split_at = int(os.environ.get("QNX_SPLIT_AT") or 3)
+    split_due = bool(split_at) and fails >= min(split_at, max(len(L), 1)) and not db.execute(
+        "SELECT 1 FROM events WHERE slice=? AND kind='giveup' AND code='split'", (slc,)).fetchone()
+    if last and last[0] == "validator:finish" and (last[1] or "") == "minor" and split_due and minors and \
+            minors % max(1, int(os.environ.get("QNX_MINOR_AS_FAIL") or 3)) == 0:
+        return {"ok": True, "slice": slc, "do": "split", "failed": fails, "step": step}   # (1.14.0) minor faults loop
+    if last and last[0] == "validator:finish" and (last[1] or "") == "minor" and step > len(L):
+        return {"ok": True, "slice": slc, "do": "exhausted", "step": step}     # (1.14.0) no end of small faults
     if last and last[0] == "validator:finish" and (last[1] or "") == "minor":   # 3 or fewer non-critical bugs: the same
         m, e = L[min(step, len(L)) - 1]                                         # coder fixes them, at the same step
         return {"ok": True, "slice": slc, "do": "coder_fix", "step": step, "model": m, "effort": e, "iter": it - 1}
@@ -207,9 +218,7 @@ def next_step(db, slc):
         return {"ok": True, "slice": slc, "do": "validator", "step": step, "model": m, "effort": e, "iter": it - 1}
     if last and last[0].endswith(":start"):
         return {"ok": True, "slice": slc, "do": "wait", "running": last[0].split(":")[0]}
-    split_at = int(os.environ.get("QNX_SPLIT_AT") or 3)
-    if split_at and fails >= min(split_at, max(len(L), 1)) and not db.execute(
-            "SELECT 1 FROM events WHERE slice=? AND kind='giveup' AND code='split'", (slc,)).fetchone():
+    if split_due:
         # (1.13.0) a higher model did not help: ask the master to cut the slice smaller (once per slice); refused, the
         # slice may come back and the ladder goes on
         return {"ok": True, "slice": slc, "do": "split", "failed": fails, "step": step}
@@ -444,7 +453,8 @@ BRIEF_DO = {"skill": "read the change (diff=FILE in the line) and the changed ru
             "skill_skipped": "tell your operator the code (needs_app: update the program first; local_changes: "
                              "someone edited the skill folder)",
             "app_skipped": "tell your operator the code and its detail once",
-            "restart": "restart the client once no task is held: ./app.sh restart"}
+            "restart": "restart the client once no task is held: ./app.sh restart",
+            "restart_failed": "run ./app.sh restart and read its output; if it fails, tell your operator the error"}
 
 
 def brief_add(sd, topic, key, line):

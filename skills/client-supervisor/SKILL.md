@@ -233,7 +233,7 @@ validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bu
    temp repo and sends the signed result. Only `pass` hands over a change; any other content ends the task as
    `runner_failed` with nothing published.
 6b. (1.13.0) **`next` says `split`**: the coder failed validation `QNX_SPLIT_AT` times (3, or as many times as the
-   ladder has steps when it has fewer) and climbing the ladder did not help. End the subagents and give up with `split` (step 7): the master cuts the slice into smaller slices, each
+   ladder has steps when it has fewer; (1.14.0) every 3 `minor` results count as one failure) and climbing the ladder did not help. End the subagents and give up with `split` (step 7): the master cuts the slice into smaller slices, each
    coded on its own (one of them may come to you). Asked once per slice: if the master cannot cut it, it may come
    back, and `next` goes on up the ladder.
 7. **Answer the gate: giving up.** Exhausted (step 2 or 4), still unclear after 5 questions (section 6), or (1.6.6)

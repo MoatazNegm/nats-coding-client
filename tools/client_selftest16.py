@@ -645,6 +645,19 @@ def test_stages(d):
     st("coder", "finish", 3, effort="high")
     st("validator", "finish", 3, effort="high", o="pass")
     step(rec("next", "--slice", S)["do"] == "hand_over", "(1.7.0) a passed validation: hand over")
+    M = "s-abcd5678"                                 # (1.14.0) non-critical faults again and again
+    for i in range(1, 4):
+        rec("stage", "--slice", M + "-r1", "--round", "1", "--role", "coder", "--ev", "start", "--model", "cheap",
+            "--effort", "low", "--iter", str(i))
+        rec("stage", "--slice", M + "-r1", "--round", "1", "--role", "coder", "--ev", "finish", "--model", "cheap",
+            "--effort", "low", "--iter", str(i))
+        rec("stage", "--slice", M + "-r1", "--round", "1", "--role", "validator", "--ev", "finish", "--model", "cheap",
+            "--effort", "low", "--iter", str(i), "--outcome", "minor")
+        if i == 2:
+            m2 = rec("next", "--slice", M)
+    m3 = rec("next", "--slice", M)
+    step(m2["do"] == "coder_fix" and m2["step"] == 1 and m3["do"] == "coder_fix" and m3["step"] == 2,
+         "(1.14.0) small faults three times in a row count as one failure: the fix goes one ladder step up")
     if old is None:
         os.environ.pop("QNX_LADDER", None)
     else:
@@ -820,7 +833,7 @@ def test_chores(d):
         os.environ["QNX_SELF_RESTART"] = "0"
         if auto0 is not None:
             os.environ["QNX_AUTO_UPDATE"] = auto0
-    step(not calls[:0] and len(calls) == 1 and "update" not in ch0 and ch1.get("restart") == "444444444444" and
+    step(len(calls) == 1 and "update" not in ch0 and ch1.get("restart") == "444444444444" and
          not os.path.exists(cl.p("update_needed.json")) and [i["topic"] for i in b1] == ["skill"] and
          "restart" not in ch2 and sorted(i["topic"] for i in b2) == ["restart", "skill"],
          "(1.14.0) the chores: the master's update notice runs app-update at once; the skill's change goes into the "

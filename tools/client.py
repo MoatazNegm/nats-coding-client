@@ -1299,8 +1299,17 @@ class Client:
                 except OSError:
                     pass
             self.log("chores: app-update:", " | ".join(out.strip().splitlines()[-3:])[:300])
+        tried = ch.get("restart_tried") or {}
+        if tried and tried.get("pid") != os.getpid():      # (1.14.0) the new process runs: the restart worked
+            ch.pop("restart_tried", None)
+        elif tried and now() - int(tried.get("at") or 0) > 600:   # still the old process: the operator is told
+            ch.pop("restart_tried", None)
+            cr.brief_add(self.dir, "restart_failed", str(tried.get("new") or "app"), "the app restart after its update "
+                         "did not happen: run ./app.sh restart and read its output")
         if ch.get("restart") and not self.st["queue"] and not self.st["running"]:
             new = ch.pop("restart")
+            if os.environ.get("QNX_SELF_RESTART", "1") != "0":
+                ch["restart_tried"] = {"new": new, "pid": os.getpid(), "at": now()}
             write_json(p, ch)
             if os.environ.get("QNX_SELF_RESTART", "1") != "0":
                 self.log("chores: the app was updated to", new, "and no task is held: restarting")

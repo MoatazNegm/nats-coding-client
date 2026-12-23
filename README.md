@@ -16,7 +16,9 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 The client program does the supervisor's mechanical rules by the clock: the skill and program update every 2 hours
 (`app-update`, `QNX_UPDATE_EVERY`; first 30 minutes after the start; `QNX_AUTO_UPDATE=0`: never), at once after the
 master's `update` notice, no new task while an update waits, and the restart once no task is held
-(`QNX_SELF_RESTART=0`: a brief item instead). What needs thinking goes
+(`QNX_SELF_RESTART=0`: a brief item instead; a restart that did not happen within 10 minutes: a brief item). Small
+faults found again and again count too: every 3 `minor` validations are one failure (`QNX_MINOR_AS_FAIL`), so
+the ladder climbs and the client asks for smaller slices. What needs thinking goes
 into the brief (`./app.sh brief`, `./app.sh brief done --id N`; the wake lists `brief:N`, again every hour while
 open, and no longer `daily` while the chores run). The skill opens with the user's rule "script first": run the
 script, never work the answer out, and write what you learn into the records through a script.
