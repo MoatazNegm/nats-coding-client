@@ -838,6 +838,16 @@ def test_chores(d):
          "restart" not in ch2 and sorted(i["topic"] for i in b2) == ["restart", "skill"],
          "(1.14.0) the chores: the master's update notice runs app-update at once; the skill's change goes into the "
          "brief; the restart waits until no task is held")
+    sd2, sk = os.path.join(d, "once"), []            # a skipped app update with the skill up to date: told once
+    os.makedirs(sd2)
+    for i in range(2):
+        cr.brief_done(sd2, all_=True) if i else None
+        cr.brief_forget(sd2, ("skill_skipped",))     # what a run with UP_TO_DATE and APP_SKIPPED forgets
+        sk.append(cr.brief_add(sd2, "app_skipped", "local_changes x", "skipped", once=True))
+    cr.brief_forget(sd2, ("app_skipped",))           # APP_UP_TO_DATE: the next skip is news again
+    sk.append(cr.brief_add(sd2, "app_skipped", "local_changes x", "skipped", once=True))
+    step(sk == [True, False, True], "(1.14.0) a skipped app update, twice, with the skill up to date: told once; "
+         "after a good app update, again")
     w = cr.wake(cl.dir, begin=True)
     step(any(x.startswith("brief:2") for x in w["why"]) and "daily" not in w["why"] and
          cr.brief_done(cl.dir, all_=True)["done"] and not any(x.startswith("brief") for x in cr.wake(cl.dir)["why"]),

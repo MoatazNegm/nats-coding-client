@@ -1276,8 +1276,11 @@ class Client:
             ch["update"] = now()
             write_json(p, ch)                                   # a run that fails is not tried again every minute
             out = await asyncio.to_thread(run or self.app_cmd, ["app-update"])
-            if any(l.split()[:1] in (["UP_TO_DATE"], ["UPDATED"], ["APP_UPDATED"]) for l in out.splitlines()):
-                cr.brief_forget(self.dir, ("skill_skipped", "app_skipped"))   # a later skip is news again
+            heads = {l.split()[0] for l in out.splitlines() if l.split()}
+            if heads & {"UP_TO_DATE", "UPDATED"}:          # that part went well: its next skip is news again
+                cr.brief_forget(self.dir, ("skill_skipped",))
+            if heads & {"APP_UP_TO_DATE", "APP_UPDATED"}:
+                cr.brief_forget(self.dir, ("app_skipped",))
             for line in out.splitlines():
                 w = line.split()
                 if not w:
