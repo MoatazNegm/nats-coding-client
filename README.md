@@ -11,6 +11,13 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## Smaller slices when a higher model does not help (1.13.0)
+
+`./app.sh next T` answers `split` once the coder failed validation `QNX_SPLIT_AT` times (3, `0` turns it off) on a
+slice: the supervisor gives up with `{"code": "split"}` and the gate sends the status `split`. The master (1.16.0)
+cuts the slice into 2 to 4 smaller slices, each coded on its own. Asked once per slice: if the master cannot cut it,
+the slice may come back and the ladder goes on.
+
 ## A dead helper uses no ladder step; an exhausted slice is left alone (1.12.3)
 
 - `./app.sh records lost --slice S --step K --model M --effort E --cause CODE [--role coder|validator]`: a helper gave

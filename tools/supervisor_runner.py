@@ -24,7 +24,7 @@ AI agent of this node) only then. Called by the client as CMD <task_dir>, for on
      (1.6.0) Right before that the gate sends the done stats as the status done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>,
      from done.json {"model", "effort", "ktokens", "seconds"} next to result.json (written first, by
      `records totals --slice S --out <task_dir>/done.json`), else from the records (`records totals`).
-   - giveup.json {"code": "exhausted" | "drop:ambiguous" | "not_reproducible"}: the status of that code is sent and the task ends with no
+   - giveup.json {"code": "exhausted" | "drop:ambiguous" | "not_reproducible" | "split"}: the status of that code is sent and the task ends with no
      result, as a refused one.
    Write either one whole (write a .tmp file, then rename it). No answer by the hard limit: the client stops this
    runner (runner_timeout).
@@ -41,7 +41,7 @@ from qnx_common import ID_RE, Refused, now, read_json, write_json  # noqa: E402
 import client_records as cr                                                   # noqa: E402
 import client                                                                 # noqa: E402  (health, ask_running)
 
-GIVEUP = ("exhausted", "drop:ambiguous", "not_reproducible")   # the supervisor's own end of a task (plan 7, 6.2;
+GIVEUP = ("exhausted", "drop:ambiguous", "not_reproducible", "split")   # the supervisor's own end of a task (plan 7, 6.2;
                                                                 # 1.6.6: the problem is not reproducible, twice)
 STALE = ("handoff.json", "result.json", "giveup.json", "refused.json", "done.json")   # of an earlier run (a restart)
 HARD_LIMIT = 21600                            # plan 14.1: 6 hours, when the client does not say (QNX_TASK_TIMEOUT)
@@ -222,7 +222,7 @@ class Gate:
                         bad_since[name] = time.monotonic()
                         self.log(name, "is there but not (yet) of the agreed form: %s" % (
                             "only outcome pass hands over a change (to give up: giveup.json)" if name == "result.json"
-                            else "code exhausted, drop:ambiguous or not_reproducible"))
+                            else "code exhausted, drop:ambiguous, not_reproducible or split"))
                     if time.monotonic() - bad_since[name] >= self.a.settle:
                         self.log(name, "is not of the agreed form: the task ends as runner_failed")
                         return 4

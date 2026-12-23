@@ -171,7 +171,7 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 ## 4. The work (§7)
 
 **(1.7.0) A script decides the next step, and every stage is reported.** Ask `./app.sh next T` what comes next
-(`coder`, `coder_fix`, `validator`, `hand_over`, `exhausted`, `wait`), with the model and effort of its ladder step
+(`coder`, `coder_fix`, `validator`, `hand_over`, `split`, `exhausted`, `wait`), with the model and effort of its ladder step
 (`QNX_LADDER`, cheapest first), instead of working it out yourself. At every start and every finish of the coder and
 the validator run `./app.sh stage T --role coder|validator --ev start|finish --model M --effort E --iter K` (the
 validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bugs, or the bug's cause, such as
@@ -219,9 +219,13 @@ validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bu
    before the pass (you do not send it yourself here). The gate ends with exit 0; the client program scans the change, opens the pull request on the master's
    temp repo and sends the signed result. Only `pass` hands over a change; any other content ends the task as
    `runner_failed` with nothing published.
+6b. (1.13.0) **`next` says `split`**: the coder failed validation `QNX_SPLIT_AT` times (3) and climbing the ladder did
+   not help. End the subagents and give up with `split` (step 7): the master cuts the slice into smaller slices, each
+   coded on its own (one of them may come to you). Asked once per slice: if the master cannot cut it, it may come
+   back, and `next` goes on up the ladder.
 7. **Answer the gate: giving up.** Exhausted (step 2 or 4), still unclear after 5 questions (section 6), or (1.6.6)
-   not reproducible twice (step 4a): write `<task_dir>/giveup.json` = `{"code": "exhausted"}`,
-   `{"code": "drop:ambiguous"}` or `{"code": "not_reproducible"}`, whole (`.tmp`, then rename).
+   not reproducible twice (step 4a), or `split` (step 6b): write `<task_dir>/giveup.json` = `{"code": "exhausted"}`,
+   `{"code": "drop:ambiguous"}`, `{"code": "not_reproducible"}` or `{"code": "split"}`, whole (`.tmp`, then rename).
    The gate records it, sends that status (you do not send it yourself) and ends the task with no result.
 8. A `received` notice (`tasks/<T>/received.json`) means the master has it. `alive`-driven re-sending of a result
    with no `received`, and deleting the result repo on `repo_received`, are the client program's job.

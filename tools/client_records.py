@@ -183,7 +183,8 @@ def stage_code(role, ev, rnd, it, model, effort, outcome=None):
 
 def next_step(db, slc):
     """(1.7.0) the next step of the slice by its stage records: the coder first; a coder that finished: the validator;
-    a validation that passed: hand over; one that failed: the coder again one ladder step up; past the top: exhausted."""
+    a validation that passed: hand over; one that failed: the coder again one ladder step up; past the top: exhausted.
+    (1.13.0) QNX_SPLIT_AT (3) failed validations: split (ask the master for smaller slices), once per slice."""
     rows = db.execute("SELECT code, note FROM events WHERE slice=? AND kind='stage' ORDER BY id", (slc,)).fetchall()
     L = ladder()
     fails = db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='validator:finish' AND "
@@ -205,6 +206,12 @@ def next_step(db, slc):
         return {"ok": True, "slice": slc, "do": "validator", "step": step, "model": m, "effort": e, "iter": it - 1}
     if last and last[0].endswith(":start"):
         return {"ok": True, "slice": slc, "do": "wait", "running": last[0].split(":")[0]}
+    split_at = int(os.environ.get("QNX_SPLIT_AT") or 3)
+    if split_at and fails >= split_at and not db.execute(
+            "SELECT 1 FROM events WHERE slice=? AND kind='giveup' AND code='split'", (slc,)).fetchone():
+        # (1.13.0) a higher model did not help: ask the master to cut the slice smaller (once per slice); refused, the
+        # slice may come back and the ladder goes on
+        return {"ok": True, "slice": slc, "do": "split", "failed": fails, "step": step}
     if step > len(L):
         return {"ok": True, "slice": slc, "do": "exhausted", "step": step}
     m, e = L[step - 1]

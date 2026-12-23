@@ -534,15 +534,15 @@ def test_app(d):
     s2 = sh("status", TID, "free text")
     with open(os.path.join(root, "VERSION")) as f:
         ver = f.read().strip()
-    step("app: coder-client version 1.12.1" in s0.stdout and "client: stopped" in s0.stdout and
+    step("app: coder-client version %s" % ver in s0.stdout and "client: stopped" in s0.stdout and
          s1.returncode == 3 and "does not run" in s1.stderr and s2.returncode == 2 and "bad_status_code" in s2.stderr,
          "./app.sh status is still the service status; ./app.sh status TASK CODE sends a code (refused / not running told)")
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.12.1" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.13.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.12.1 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.13.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):
@@ -633,6 +633,14 @@ def test_stages(d):
          (long or len(cl_code) <= 64),
          "(1.7.0) stages: each start and finish becomes the status st:... (at most 64 characters); the next step by "
          "script: the validator, then the coder again one ladder step up, exhausted past the top")
+    os.environ["QNX_SPLIT_AT"] = "2"
+    n4 = rec("next", "--slice", S)
+    rec("event", "--slice", S, "--kind", "giveup", "--code", "split")
+    n5 = rec("next", "--slice", S)
+    os.environ.pop("QNX_SPLIT_AT")
+    step(n4["do"] == "split" and n4["failed"] == 2 and n5["do"] == "exhausted",
+         "(1.13.0) a higher model did not help (QNX_SPLIT_AT failed validations): ask the master for smaller slices, once "
+         "per slice; asked already: the ladder goes on")
     st("coder", "start", 3, effort="high")
     st("coder", "finish", 3, effort="high")
     st("validator", "finish", 3, effort="high", o="pass")
