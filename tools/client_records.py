@@ -436,6 +436,54 @@ def query(state_dir, sql):
             "truncated": len(rows) > QUERY_ROWS}
 
 
+# ---------- (1.14.0) the brief of the timed chores (client.py chores_loop) ----------
+BRIEF_FILE = "brief.json"
+CHORES_FRESH = 600
+BRIEF_DO = {"skill": "read the change (diff=FILE in the line) and the changed rules; follow them as they now stand",
+            "skill_skipped": "tell your operator the code (needs_app: update the program first; local_changes: "
+                             "someone edited the skill folder)",
+            "app_skipped": "tell your operator the code and its detail once",
+            "restart": "restart the client once no task is held: ./app.sh restart"}
+
+
+def brief_add(sd, topic, key, line):
+    p = os.path.join(sd, BRIEF_FILE)
+    b = read_json(p) or {"items": [], "n": 0}
+    if any(i["topic"] == topic and i["key"] == key and not i.get("done") for i in b["items"]):
+        return False
+    b["n"] += 1
+    b["items"] = [i for i in b["items"] if not i.get("done") or time.time() - i.get("done_at", 0) < 86400][-200:]
+    b["items"].append({"id": b["n"], "at": int(time.time()), "topic": topic, "key": str(key)[:60],
+                       "line": re.sub(r"[^A-Za-z0-9 _.:/,=()+#@-]", "", str(line))[:200]})
+    write_json(p, b, mode=0o600)
+    return True
+
+
+def brief_rows(sd, all_=False):
+    b = read_json(os.path.join(sd, BRIEF_FILE)) or {"items": []}
+    return [dict(i, do=BRIEF_DO.get(i["topic"], "read the line")) for i in b["items"] if all_ or not i.get("done")]
+
+
+def brief_done(sd, bid=None, all_=False):
+    p = os.path.join(sd, BRIEF_FILE)
+    b = read_json(p) or {"items": [], "n": 0}
+    done = []
+    for i in b["items"]:
+        if not i.get("done") and (all_ or i["id"] == bid):
+            i["done"], i["done_at"] = True, int(time.time())
+            done.append(i["id"])
+    if not done:
+        raise Refused("no_item", "no open brief item %s" % bid)
+    write_json(p, b, mode=0o600)
+    return {"ok": True, "done": done}
+
+
+def chores_run(sd, t=None):
+    if os.environ.get("QNX_CHORES", "1") == "0":
+        return False
+    return (t or time.time()) - int((read_json(os.path.join(sd, "chores.json")) or {}).get("at") or 0) <= CHORES_FRESH
+
+
 # ---------- (1.6.3) wake: is the client supervisor needed now? ----------
 
 WAKE_FILE = "wake.json"      # what the last pass saw (this node only)
@@ -554,10 +602,15 @@ def wake(sd, hdir=None, begin=False, t=None):
         why.append("health")
     if work and t - int(w.get("pass", 0) or 0) >= WAKE_REPORT:
         why.append("report")
-    if t - int(w.get("daily", 0) or 0) >= WAKE_DAILY:
+    if t - int(w.get("daily", 0) or 0) >= WAKE_DAILY and not chores_run(sd, t):   # (1.14.0) the chores do it
         why.append("daily")
+    br = [i["id"] for i in brief_rows(sd)]                       # (1.14.0) what the chores leave for thinking
+    if br and (br != (w.get("brief") or []) or t - int(w.get("brief_at", 0) or 0) >= 3600):
+        why.append("brief:%d" % len(br))
+        if begin:
+            w["brief_at"] = t
     if begin:
-        w.update(handoffs=hand, notices=nc, helpers=hm, down=down, chat=co, **{"pass": t})
+        w.update(handoffs=hand, notices=nc, helpers=hm, down=down, chat=co, brief=br, **{"pass": t})
         if "daily" in why:
             w["daily"] = t
         write_json(os.path.join(sd, WAKE_FILE), w, mode=0o600)
@@ -570,6 +623,10 @@ def run(a):
         return query(sd, a.sql)
     if a.cmd == "wake":
         return wake(sd, a.helpers, a.begin)
+    if a.cmd == "brief":                                     # (1.14.0)
+        return {"ok": True, "items": brief_rows(sd, a.all)}
+    if a.cmd == "brief-done":
+        return brief_done(sd, a.id, a.all)
     slc = slice_arg(a.slice)
     db = open_db(sd)
     try:
@@ -670,7 +727,7 @@ def run(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["seen", "attempt", "failure", "exhausted", "bar", "done", "event", "query", "usage",
-                                    "totals", "wake", "stage", "next", "lost", "reopen"])
+                                    "totals", "wake", "stage", "next", "lost", "reopen", "brief", "brief-done"])
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--slice")
     ap.add_argument("--round", type=int)
@@ -692,10 +749,12 @@ def main(argv=None):
     ap.add_argument("--seconds", type=int)
     ap.add_argument("--out")
     ap.add_argument("--helpers", help="wake: the helpers folder")
+    ap.add_argument("--id", type=int, help="brief-done: the item")
+    ap.add_argument("--all", action="store_true", help="brief: also done items; brief-done: every open item")
     ap.add_argument("--begin", action="store_true", help="wake: the first step of a pass (marks what is there as seen)")
     a = ap.parse_args(argv)
     try:
-        if a.cmd not in ("query", "wake") and not a.slice:
+        if a.cmd not in ("query", "wake", "brief", "brief-done") and not a.slice:
             raise Refused("bad_slice", "--slice ID is required")
         need = {"attempt": ("round", "model", "effort", "step"), "failure": ("step", "model", "effort", "cause"),
                 "done": ("outcome",), "event": ("kind",), "query": ("sql",),

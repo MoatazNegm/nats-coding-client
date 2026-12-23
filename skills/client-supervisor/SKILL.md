@@ -20,6 +20,15 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 
 ## 0. Rules that hold all the time
 
+- **Script first** (1.14.0, the user's rule): for every question a script answers, run it and use its output; never
+  work it out from logs, files or what you remember: what to do next (`./app.sh next T`, `./app.sh brief`), where
+  things stand (`./app.sh health`, `./app.sh notices T`, `./app.sh records seen --slice S`, `./app.sh records
+  totals --slice S`), the brokers (`./app.sh brokers list`). Everything you learn or decide goes into your records
+  through a script (`./app.sh records event --slice S --kind info --code CODE --note "..."`; every run:
+  `records usage`; every stage: `./app.sh stage`), so the master's reports read it. The client program's **timed
+  chores** do the daily skill and program update by themselves (and at once after the master's `update` notice),
+  restart the client once no task is held, and put what needs you into **the brief** (the wake lists `brief:N`):
+  `./app.sh brief`, do each item's `do`, then `./app.sh brief done --id N`.
 - **Chase the work, always** (1.6.8, the user's rule): your main aim, as every supervisor's in the network, is that
   the work moves. Never leave a stalled helper (coder or validator) without stopping it and starting a new one one
   step up (section 8), and never leave your task waiting without a reason in your records.
@@ -75,7 +84,8 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   subagent of yours would end with your pass anyway. The coder and the validator are **helpers started by your
   manager through files** (section 8); they keep working between your passes. A coder kept waiting with its
   context (section 4) is a helper you write to through its `inbox.md`.
-- **Update your skill and the client program once a day** (when the wake lists `daily`), and at once when the master
+- **Update your skill and the client program once a day** (1.14.0: the timed chores do this, and the wake lists
+  `daily` only when they do not run, an older program): when the wake lists `daily`, and at once when the master
   sends `update` (section 5): `./app.sh app-update`. It runs the skill update below first (its line comes first),
   then moves the whole program to the branch's newest commit, fast forward only. The key file pins no release since
   1.6.2, so it keeps working. `APP_UP_TO_DATE`: nothing. `APP_UPDATED OLD..NEW`: restart the client
@@ -126,8 +136,9 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
    you were woken, as codes: `handoff:N` (a new hand-over), `notices:N` (new notices from the master; the routine
    `alive` is left out), `helpers:N` (a helper ended, stalled or was never started), `health` (the broker or the
    master went down), `report` (a task is in work and the 30-minute `p:` status is due), `daily` (the daily
-   update), `chat:N` (1.8.0: a master asked you something or told you to do something, section 6a). It marks them
-   seen, so the next wake comes only for something new.
+   update), `chat:N` (1.8.0: a master asked you something or told you to do something, section 6a), `brief:N`
+   (1.14.0: the chores left you something: `./app.sh brief`, section 0). It marks them seen, so the next wake comes
+   only for something new.
 1. `./app.sh health`. `broker_down` true: tell your operator once "broker unreachable" (1.12.0: with several brokers
    it means NO broker is up and registered; one broker down alone shows only under `brokers`, section 9).
    `master_down` true (no `alive` for 65 minutes): tell your operator once "master down". Keep working either way.

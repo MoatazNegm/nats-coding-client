@@ -11,6 +11,15 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## Script first; the timed chores and the brief (1.14.0)
+
+The client program does the supervisor's mechanical rules by the clock: the daily skill and program update
+(`app-update`, first 30 minutes after the start; `QNX_AUTO_UPDATE=0`: never), at once after the master's `update`
+notice, and the restart once no task is held (`QNX_SELF_RESTART=0`: a brief item instead). What needs thinking goes
+into the brief (`./app.sh brief`, `./app.sh brief done --id N`; the wake lists `brief:N`, again every hour while
+open, and no longer `daily` while the chores run). The skill opens with the user's rule "script first": run the
+script, never work the answer out, and write what you learn into the records through a script.
+
 ## Smaller slices when a higher model does not help (1.13.0)
 
 `./app.sh next T` answers `split` once the coder failed validation `QNX_SPLIT_AT` times (3, `0` turns it off) on a

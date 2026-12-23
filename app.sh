@@ -73,6 +73,9 @@ case "$1" in
     shift; exec "$PY" tools/client_brokers.py "$@" --state-dir "$QNX_STATE_DIR" --key-file "$QNX_KEY_FILE" ;;
   records)   # (1.6) the client supervisor's records, keyed by slice ID
     shift; exec "$PY" tools/client_records.py "$@" --state-dir "$QNX_STATE_DIR" ;;
+  brief)     # (1.14.0) what the timed chores leave for the supervisor: brief [--all] | brief done --id N|--all
+    shift; if [ "${1:-}" = done ]; then shift; exec "$PY" tools/client_records.py brief-done "$@" --state-dir "$QNX_STATE_DIR"; fi
+    exec "$PY" tools/client_records.py brief "$@" --state-dir "$QNX_STATE_DIR" ;;
   connect-test)   # one connection with the key file (default: this client's), then closed: says whether the broker accepts the key
     rel=(); [ "$QNX_NO_RELEASE_CHECK" = "1" ] && rel=(--no-release-check)
     if out="$("$PY" tools/client.py check --key-file "${2:-$QNX_KEY_FILE}" "${rel[@]}" 2>&1)"; then ok "$out"; else bad "$out"; fi

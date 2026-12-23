@@ -540,9 +540,9 @@ def test_app(d):
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.13.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.14.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.13.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.14.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):
@@ -789,6 +789,45 @@ def test_lost(d):
             os.environ["QNX_LADDER"] = old
 
 
+def test_chores(d):
+    """(1.14.0) the timed chores: the daily update by the clock (and at once after the master's update notice), the
+    restart once no task is held, what needs thinking in the brief; the wake lists brief:N, not daily."""
+    import asyncio
+    import client_records as cr
+    d = os.path.join(d, "chores")
+    os.makedirs(d, mode=0o700)
+    cl = make_client(d, q.Key(q.new_seed()[0]).pub)
+    os.environ["QNX_SELF_RESTART"] = "0"
+    out = ("UPDATED client-supervisor 111111111111..222222222222 files=1 diff=/x/skill.diff\n"
+           "APP_UPDATED 333333333333..444444444444\n")
+    calls = []
+    def run(args):
+        calls.append(args)
+        return out
+    loop = asyncio.new_event_loop()
+    try:
+        ch0 = loop.run_until_complete(cl.chores_round(time.time(), run=run))       # just started: not yet
+        q.write_json(cl.p("update_needed.json"), {"at": 1})
+        cl.st["running"] = "s-abcd1234-r1"
+        ch1 = loop.run_until_complete(cl.chores_round(time.time(), run=run))       # the master asked: at once
+        b1 = cr.brief_rows(cl.dir)
+        cl.st["running"] = None
+        ch2 = loop.run_until_complete(cl.chores_round(time.time(), run=run))       # no task held: the restart
+        b2 = cr.brief_rows(cl.dir)
+    finally:
+        loop.close()
+        os.environ.pop("QNX_SELF_RESTART", None)
+    step(not calls[:0] and len(calls) == 1 and "update" not in ch0 and ch1.get("restart") == "444444444444" and
+         not os.path.exists(cl.p("update_needed.json")) and [i["topic"] for i in b1] == ["skill"] and
+         "restart" not in ch2 and sorted(i["topic"] for i in b2) == ["restart", "skill"],
+         "(1.14.0) the chores: the master's update notice runs app-update at once; the skill's change goes into the "
+         "brief; the restart waits until no task is held")
+    w = cr.wake(cl.dir, begin=True)
+    step(any(x.startswith("brief:2") for x in w["why"]) and "daily" not in w["why"] and
+         cr.brief_done(cl.dir, all_=True)["done"] and not any(x.startswith("brief") for x in cr.wake(cl.dir)["why"]),
+         "(1.14.0) the wake lists brief:N (never daily while the chores run); brief done clears it")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dir", required=True)
@@ -807,6 +846,7 @@ def main():
         test_lost(d)
         test_chat(d)
         test_brokers(d)
+        test_chores(d)
     except Exception as e:
         import traceback
         traceback.print_exc()

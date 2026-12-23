@@ -62,7 +62,7 @@ and on its git host with --unpublish-cmd). The session bridge never sends a body
 body_too_large instead.
 The client only dials out. It pins the certificate authority and the master's public key from the
 key file, acts on a task or a note only with a valid master signature, and never prints the seed."""
-import argparse, asyncio, errno, glob, hashlib, json, os, random, re, secrets, shlex, shutil, signal, sys, time, traceback
+import argparse, asyncio, errno, glob, hashlib, json, os, random, re, secrets, shlex, shutil, signal, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qnx_common import _task_dir, _plain  # noqa: E402  (validator run 28) the spool readers that never follow a link
 from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_line, canon, check_chunk, check_files,
@@ -134,6 +134,9 @@ def runner_env_names(text):
                 "(never a NAME=VALUE pair, never a value)" % n[:40])
     return names
 HERE = os.path.dirname(os.path.abspath(__file__))
+APP_SH = os.path.join(os.path.dirname(HERE), "app.sh")
+CHORE_EVERY, CHORE_FIRST, CHORE_UPDATE_EVERY = 60, 1800, 86400   # (1.14.0) the timed chores
+CONTAINER_SKIPS = ("read_only", "not_a_checkout", "git_refused")  # a container: the operator updates the host clone
 FIXER_MODES = ("auto", "all", "off")   # which tasks wait for a fixer's result instead of the runner (--fixer, QNX_FIXER)
 
 def announce_version():
@@ -502,7 +505,8 @@ class Client:
         for s in self.ordered():
             s.task = asyncio.ensure_future(self.session_loop(s))
         tasks = [asyncio.ensure_future(self.worker()), asyncio.ensure_future(self.requests_loop()),
-                 asyncio.ensure_future(self.status_loop()), asyncio.ensure_future(self.list_loop())]
+                 asyncio.ensure_future(self.status_loop()), asyncio.ensure_future(self.list_loop()),
+                 asyncio.ensure_future(self.chores_loop())]
         self.wake.set()
         await self.stop.wait()
         for t in tasks + [s.task for s in self.ordered() if s.task]:
@@ -1239,6 +1243,72 @@ class Client:
         if n:
             self.save()
         return n
+
+    # ---------- (1.14.0) the timed chores: the supervisor's mechanical rules, by the clock ----------
+    async def chores_loop(self):
+        """Every minute: the daily skill and app update (and at once after the master's `update` notice), the restart
+        once no task is held; what needs thinking goes into the brief (client_records brief; the wake: brief:N)."""
+        if os.environ.get("QNX_CHORES", "1") == "0":
+            return
+        t0 = time.time()
+        while True:
+            try:
+                await asyncio.sleep(CHORE_EVERY)
+                await self.chores_round(t0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.log("chores error", traceback.format_exc()[-300:])
+
+    async def chores_round(self, t0, run=None):
+        import client_records as cr
+        p = self.p("chores.json")
+        ch = read_json(p) or {}
+        ch["at"] = now()
+        asked = os.path.exists(self.p("update_needed.json"))
+        auto = os.environ.get("QNX_AUTO_UPDATE", "1") != "0"
+        due = auto and time.time() - t0 >= CHORE_FIRST and now() - int(ch.get("update") or 0) >= CHORE_UPDATE_EVERY
+        if due or (asked and auto):
+            ch["update"] = now()
+            out = await asyncio.to_thread(run or self.app_cmd, ["app-update"])
+            for line in out.splitlines():
+                w = line.split()
+                if not w:
+                    continue
+                if w[0] == "UPDATED" and len(w) >= 3:
+                    diff = next((x[5:] for x in w if x.startswith("diff=")), "")
+                    cr.brief_add(self.dir, "skill", w[2].split("..")[-1][:12],
+                                 "the skill changed: diff=%s; read it and the changed rules" % diff)
+                elif w[0] == "SKIPPED" and len(w) >= 3 and w[2] not in CONTAINER_SKIPS:
+                    cr.brief_add(self.dir, "skill_skipped", w[2], "the skill update was skipped: %s" % " ".join(w[2:]))
+                elif w[0] == "APP_UPDATED" and len(w) >= 2:
+                    ch["restart"] = w[1].split("..")[-1][:12]
+                elif w[0] == "APP_SKIPPED" and len(w) >= 2 and w[1] not in CONTAINER_SKIPS:
+                    cr.brief_add(self.dir, "app_skipped", w[1], "the app update was skipped: %s" % " ".join(w[1:]))
+            if asked:
+                try:
+                    os.replace(self.p("update_needed.json"), self.p("update_needed.done.json"))
+                except OSError:
+                    pass
+            self.log("chores: app-update:", " | ".join(out.strip().splitlines()[-3:])[:300])
+        if ch.get("restart") and not self.st["queue"] and not self.st["running"]:
+            new = ch.pop("restart")
+            write_json(p, ch)
+            if os.environ.get("QNX_SELF_RESTART", "1") != "0":
+                self.log("chores: the app was updated to", new, "and no task is held: restarting")
+                subprocess.Popen(["/bin/sh", "-c", "sleep 3; exec \"$0\" restart", APP_SH], cwd=os.path.dirname(APP_SH),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            else:
+                cr.brief_add(self.dir, "restart", new, "the app was updated to %s: restart it (./app.sh restart)" % new)
+            return ch
+        write_json(p, ch)
+        return ch
+
+    def app_cmd(self, args):
+        r = subprocess.run([APP_SH] + list(args), cwd=os.path.dirname(APP_SH), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=900)
+        return r.stdout.decode("utf-8", "replace")
 
     # ---------- the own queue: one task in progress at a time ----------
     async def worker(self):
