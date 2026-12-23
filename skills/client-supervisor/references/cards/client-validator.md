@@ -15,6 +15,9 @@ You check the coder's change against its task, including security, the same way 
 1. Check the change meets `TASK.md` and keeps every contract. Stubs and contract files are unchanged; nothing outside
    the slice changed.
 2. Run the slice's tests.
+   **Count the cases that really ran** (all runs, old and new): a runner's "pass" for a file proves nothing.
+   `node --test` passes a test file that only exports a list of cases, and no case runs: use the file's own runner or
+   harness. Report the number of cases executed; 0 cases run is NOT a pass (nor is a file whose cases did not run).
 3. Look for **vulnerabilities and back doors** the coder added, by inexperience or on purpose. A serious one is a
    critical bug.
 4. Check every `KNOWN-VULN: <library> <version> <advisory id>` comment: the vulnerability must really come from that

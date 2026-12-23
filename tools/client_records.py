@@ -9,6 +9,10 @@ prints ONE line of JSON ({"ok": false, "code": ...} and exit code 2 when it is r
                                           "last_model": M|null, "last_effort": E|null}
   attempt --slice ID --round N --model M --effort E --step K      a coder (or validator) attempt starts
   failure --slice ID --step K --model M --effort E --cause CODE   an attempt failed (append-only)
+  lost --slice ID --step K --model M --effort E --cause CODE [--role coder|validator]
+                                         (1.12.3) a helper died with no result: no failure, the same step again
+  reopen --slice ID --step K             (1.12.3) give back step K, only if its failure was a dead helper or a coder
+                                         that ran below the step; the old rows are kept in `voided`
   exhausted --slice ID                   the top of the ladder was reached: the client is exhausted on the slice
   bar --slice ID                         the slice is barred here (dropped, or told to drop it): also written to
                                          <state dir>/barred.json, which the running client reads before it answers
@@ -59,6 +63,9 @@ SEEN = ("new", "failed", "exhausted", "barred", "working")
 # the total context in thousands of tokens and s the total working seconds, whole numbers from 1. client.py takes the
 # same form as one of the agreed status codes (STATUS_CODE_RE); the whole code is a short code (CODE_RE, <= 64).
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# (1.12.3) failure causes that mean "the helper gave no result": never a failure of a step (records lost)
+DEAD_CAUSES = ("helper_died", "context_overflow", "no_result", "lost")
 DONE_RE = re.compile(r"^done:m([A-Za-z0-9_.-]{1,40}):e([A-Za-z0-9_.-]{1,40}):k([1-9][0-9]{0,8}):s([1-9][0-9]{0,8})$")
 DONE_FIELDS = ("model", "effort", "ktokens", "seconds")
 STAGE_RE = re.compile(r"^st:(coder|validator):(start|finish):r([0-9]{1,4}):i([0-9]{1,3}):m([A-Za-z0-9_.-]{1,16})"
@@ -73,6 +80,95 @@ def ladder():
         for e in [x for x in es.split(",") if x.strip()] or ["medium"]:
             out.append((m.strip(), e.strip()))
     return out or [("default", "medium"), ("default", "high")]
+
+
+def lower(model, effort, want_model, want_effort):
+    """(1.12.3) True when model/effort rank below the wanted pair (the model first, then the effort). Models rank by
+    the ladder when it names both, else haiku < sonnet < opus < fable. False when they cannot be compared."""
+    order = list(dict.fromkeys(m for m, _ in ladder()))
+    if model not in order or want_model not in order:
+        order = ["haiku", "sonnet", "opus", "fable"]
+    if model not in order or want_model not in order or effort not in EFFORTS or want_effort not in EFFORTS:
+        return False
+    return (order.index(model), EFFORTS.index(effort)) < (order.index(want_model), EFFORTS.index(want_effort))
+
+
+def below(step, model, effort):
+    """(1.12.3) True when model/effort rank below step `step` of QNX_LADDER (never past the top, or with no ladder)."""
+    L = ladder()
+    return step <= len(L) and lower(model, effort, *L[step - 1])
+
+
+def ran_coder(db, slc, step, until=None):
+    """(1.12.3) (attempt row (at, model, effort) or None, what really ran (model, effort) or None) of the newest attempt
+    at `step`: the newest coder usage recorded since that attempt (up to `until`)."""
+    att = db.execute("SELECT at, model, effort FROM attempts WHERE slice=? AND step=? ORDER BY id DESC LIMIT 1",
+                     (slc, step)).fetchone()
+    if not att:
+        return None, None
+    ran = db.execute("SELECT model, effort FROM usage WHERE slice=? AND role='coder' AND at>=? AND at<=? "
+                     "ORDER BY id DESC LIMIT 1", (slc, att[0], until or 2 ** 62)).fetchone()
+    return att, ran
+
+
+def lost(db, slc, role, step, model, effort, cause):
+    """(1.12.3) A coder or validator that died with no result: no failure, the ladder step stays. The stage row
+    `<role>:lost` makes `next` ask for that role again at the same step."""
+    event(db, "lost", slc, cause, "%s step %d ran %s %s" % (role, step, model, effort))
+    event(db, "stage", slc, "%s:lost" % role)
+    touch(db, slc, "working")
+    return {"ok": True, "slice": slc, "status": status_of(db, slc), "role": role, "step": step}
+
+
+def reopen(db, state_dir, slc, step):
+    """(1.12.3) Give back ladder step `step`, only when its failure was no real try: its cause says the helper gave no
+    result, or the coder that ran was below the step. The rows are moved to `voided` (never lost), the slice is no
+    longer exhausted, and `next` asks for the coder at that step."""
+    if seen(db, state_dir, slc)["status"] == "barred":
+        raise Refused("barred", "a barred slice is never reopened")
+    top = db.execute("SELECT MAX(step) FROM failures WHERE slice=?", (slc,)).fetchone()[0]
+    if top is None or step != top:
+        raise Refused("not_top_step", "only the highest failed step can be reopened (%s)" % (top or "none"))
+    fail = db.execute("SELECT at, cause FROM failures WHERE slice=? AND step=? ORDER BY id DESC LIMIT 1",
+                      (slc, step)).fetchone()
+    att, ran = ran_coder(db, slc, step, until=fail[0])
+    low = bool(ran) and lower(ran[0], ran[1], att[1], att[2])
+    if not (low or fail[1] in DEAD_CAUSES):
+        raise Refused("step_was_run", "the records show no dead helper and no coder below this step: it stays used")
+    since = att[0] if att else fail[0]
+    for table, where, args in (("failures", "slice=? AND step=?", (slc, step)),
+                               ("attempts", "slice=? AND step=?", (slc, step)),
+                               ("events", "slice=? AND kind='stage' AND at>=?", (slc, since))):
+        cur = db.execute("SELECT * FROM %s WHERE %s" % (table, where), args)
+        cols = [c[0] for c in cur.description]
+        for row in cur.fetchall():
+            db.execute("INSERT INTO voided(at, slice, source, data) VALUES (?, ?, ?, ?)",
+                       (int(time.time()), slc, table, json.dumps(dict(zip(cols, row)))))
+        db.execute("DELETE FROM %s WHERE %s" % (table, where), args)
+    why = "ran %s %s" % ran if low else fail[1]
+    event(db, "reopen", slc, "step%d" % step, "step %d reopened: %s" % (step, why))
+    event(db, "stage", slc, "coder:lost")
+    left = db.execute("SELECT COUNT(*) FROM failures WHERE slice=?", (slc,)).fetchone()[0]
+    db.execute("UPDATE slices SET status=?, outcome=NULL, updated=? WHERE slice=?",
+               ("failed" if left else "working", int(time.time()), slc))
+    return {"ok": True, "slice": slc, "status": status_of(db, slc), "next_step": step, "why": why}
+
+
+def exhausted_read(state_dir, slc):
+    """(1.12.3) True when the records name the slice exhausted here (read only; no records: False). The running client
+    never answers an offer of such a slice, so the broker does not assign it to this client again."""
+    path = os.path.join(state_dir, DB)
+    if not os.path.exists(path):
+        return False
+    try:
+        db = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+        try:
+            row = db.execute("SELECT status FROM slices WHERE slice=?", (slc,)).fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return False
+    return bool(row) and row[0] == "exhausted"
 
 
 def stage_code(role, ev, rnd, it, model, effort, outcome=None):
@@ -92,7 +188,8 @@ def next_step(db, slc):
     L = ladder()
     fails = db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='validator:finish' AND "
                        "COALESCE(note,'') NOT IN ('', 'pass', 'minor')", (slc,)).fetchone()[0]
-    step = fails + 1
+    top = db.execute("SELECT MAX(step) FROM failures WHERE slice=?", (slc,)).fetchone()[0] or 0
+    step = max(fails, top) + 1                       # (1.12.3) a failure recorded without a stage row counts too
     it = 1 + db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='coder:start'", (slc,)).fetchone()[0]
     last = rows[-1] if rows else None
     if last and last[0] == "validator:finish" and (last[1] or "") == "pass":
@@ -101,6 +198,9 @@ def next_step(db, slc):
         m, e = L[min(step, len(L)) - 1]                                         # coder fixes them, at the same step
         return {"ok": True, "slice": slc, "do": "coder_fix", "step": step, "model": m, "effort": e, "iter": it - 1}
     if last and last[0] == "coder:finish":
+        m, e = L[min(step, len(L)) - 1]
+        return {"ok": True, "slice": slc, "do": "validator", "step": step, "model": m, "effort": e, "iter": it - 1}
+    if last and last[0] == "validator:lost":         # (1.12.3) the validator died: a new one, the same step
         m, e = L[min(step, len(L)) - 1]
         return {"ok": True, "slice": slc, "do": "validator", "step": step, "model": m, "effort": e, "iter": it - 1}
     if last and last[0].endswith(":start"):
@@ -118,6 +218,8 @@ CREATE TABLE IF NOT EXISTS attempts (id INTEGER PRIMARY KEY, at INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS failures (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, slice TEXT NOT NULL,
     step INTEGER NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, cause TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bars (slice TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS voided (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, slice TEXT NOT NULL,
+    source TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
     slice TEXT, code TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, slice TEXT NOT NULL,
@@ -487,6 +589,8 @@ def run(a):
             out = {"ok": True, "slice": slc, "status_code": sc}
         elif a.cmd == "attempt":
             vals = (slc, number(a.round, "round"), number(a.step, "step"), code(a.model, "model"), code(a.effort, "effort"))
+            if below(a.step, a.model, a.effort):
+                raise Refused("below_step", "ladder step %d is %s %s: run the coder there" % ((a.step,) + ladder()[a.step - 1]))
             db.execute("INSERT INTO attempts(at, slice, round, step, model, effort) VALUES (?, ?, ?, ?, ?, ?)",
                        (int(time.time()),) + vals)
             touch(db, slc, "working", last_round=a.round)
@@ -501,11 +605,26 @@ def run(a):
             out = {"ok": True, "slice": slc, "role": a.role, "tokens": a.tokens, "seconds": a.seconds}
         elif a.cmd == "failure":
             vals = (slc, number(a.step, "step"), code(a.model, "model"), code(a.effort, "effort"), code(a.cause, "cause"))
+            if a.cause in DEAD_CAUSES:
+                raise Refused("not_a_failure", "a helper with no result uses no step: records lost")
+            att, ran = ran_coder(db, slc, a.step)
+            if ran:                                   # (1.12.3) what really ran is what is recorded
+                if lower(ran[0], ran[1], att[1], att[2]):
+                    raise Refused("step_not_run", "the coder that ran was %s %s, below step %d: records lost, then run "
+                                  "the step" % (ran[0], ran[1], a.step))
+                vals = (slc, vals[1], ran[0], ran[1], vals[4])
             db.execute("INSERT INTO failures(at, slice, step, model, effort, cause) VALUES (?, ?, ?, ?, ?, ?)",
                        (int(time.time()),) + vals)
             touch(db, slc, "failed")
             top = db.execute("SELECT MAX(step) FROM failures WHERE slice=?", (slc,)).fetchone()[0]
             out = {"ok": True, "slice": slc, "status": status_of(db, slc), "next_step": top + 1}
+        elif a.cmd == "lost":
+            if (a.role or "coder") not in ("coder", "validator"):
+                raise Refused("bad_role", "--role coder|validator")
+            out = lost(db, slc, a.role or "coder", number(a.step, "step"), token(a.model, "model"),
+                       token(a.effort, "effort"), code(a.cause, "cause"))
+        elif a.cmd == "reopen":
+            out = reopen(db, sd, slc, number(a.step, "step"))
         elif a.cmd == "exhausted":
             touch(db, slc, "exhausted")
             event(db, "exhausted", slc)
@@ -544,7 +663,7 @@ def run(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["seen", "attempt", "failure", "exhausted", "bar", "done", "event", "query", "usage",
-                                    "totals", "wake", "stage", "next"])
+                                    "totals", "wake", "stage", "next", "lost", "reopen"])
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--slice")
     ap.add_argument("--round", type=int)
@@ -573,6 +692,7 @@ def main(argv=None):
             raise Refused("bad_slice", "--slice ID is required")
         need = {"attempt": ("round", "model", "effort", "step"), "failure": ("step", "model", "effort", "cause"),
                 "done": ("outcome",), "event": ("kind",), "query": ("sql",),
+                "lost": ("step", "model", "effort", "cause"), "reopen": ("step",),
                 "stage": ("round", "role", "ev", "model", "effort", "iter"),
                 "usage": ("round", "role", "model", "effort", "mn", "en", "tokens", "seconds")}.get(a.cmd, ())
         for n in need:

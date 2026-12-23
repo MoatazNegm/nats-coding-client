@@ -4,7 +4,7 @@ the new notices (alive, received, go, reject, answered, drop, warn_loop, done_as
 `alive`, barred slices (offer, task), the status command and its codes (done: too), health, the notices listing, and
 client_records (usage and totals too). The keys here are throwaway keys made for this test only. Prints PASS/FAIL per step and RESULT;
 exit 0 or 1."""
-import argparse, asyncio, contextlib, io, json, os, shutil, stat, subprocess, sys, time
+import argparse, asyncio, contextlib, io, json, os, shutil, sqlite3, stat, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import qnx_common as q          # noqa: E402
@@ -200,6 +200,10 @@ def test_notices(d):
     a2 = cl.take_offer({"q": "q2", "task_id": "s-dddd4444-r1", "window": 1})
     step(a1 is None and a2 is not None and q.loads(a2)["data"]["ready"] is True,
          "an offer of a barred slice (another round too) is not answered at all; another slice is answered")
+    cl.offer = None
+    records(sd, "exhausted", "--slice", "s-exha0001")
+    a3 = cl.take_offer({"q": "q3", "task_id": "s-exha0001-r9", "window": 1})
+    step(a3 is None, "(1.12.3) an offer of a slice the records name exhausted is never answered")
     cl.offer = None
     task = {"task_id": "s-7k2q9xw4-r5", "task_hash": "a" * 64, "name": "s", "description": "s", "needs": ["api"],
             "files": [], "expires_at": q.now() + 600}
@@ -715,6 +719,68 @@ def test_brokers(d):
          "a list learned from a dispatcher (1.10/1.11) is not used; one broker alone: as before")
 
 
+def test_lost(d):
+    """(1.12.3) a dead helper uses no step; a lower-model try can be reopened; an exhausted slice is left alone."""
+    sd = os.path.join(d, "lost")
+    os.makedirs(sd)
+    old = os.environ.get("QNX_LADDER")
+    os.environ["QNX_LADDER"] = "sonnet:high;opus:medium,high,max"
+    S = "s-lost0001"
+    at = ["--slice", S, "--round", "5"]
+    me = lambda m, e: ["--model", m, "--effort", e]
+
+    def run(*argv):
+        return records(sd, *argv)[1]               # a refusal is its JSON: the code is what is checked
+
+    def stage(role, ev, m, e, *more):
+        return run("stage", *at, "--role", role, "--ev", ev, "--iter", "1", *me(m, e), *more)
+
+    try:
+        for k, (m, e) in enumerate([("sonnet", "high"), ("opus", "medium"), ("opus", "high")], 1):
+            run("failure", "--slice", S, "--step", str(k), *me(m, e), "--cause", "wrong_output")
+        run("attempt", *at, "--step", "4", *me("opus", "max"))
+        stage("coder", "start", "opus", "max")
+        r = run("lost", "--slice", S, "--step", "4", *me("opus", "max"), "--cause", "context_overflow")
+        n = run("next", "--slice", S)
+        step(r.get("step") == 4 and (n.get("do"), n.get("step")) == ("coder", 4) and
+             run("seen", "--slice", S)["failures"] == 3, "records lost: no failure, the coder again at step 4")
+        step(run("attempt", *at, "--step", "4", *me("sonnet", "max")).get("code") == "below_step" and
+             run("failure", "--slice", S, "--step", "4", *me("opus", "max"), "--cause", "context_overflow")
+             .get("code") == "not_a_failure", "an attempt below the step and a no-result failure are refused")
+        run("usage", *at, "--role", "coder", *me("sonnet", "high"), "--mn", "1", "--en", "3", "--tokens", "9",
+            "--seconds", "9")
+        step(run("failure", "--slice", S, "--step", "4", *me("opus", "max"), "--cause", "long_lines")
+             .get("code") == "step_not_run", "a coder that ran below the step uses no step")
+        db = sqlite3.connect(os.path.join(sd, "records.sqlite"))     # the row an older app recorded
+        db.execute("INSERT INTO failures(at, slice, step, model, effort, cause) VALUES (?, ?, 4, 'opus', 'max', "
+                   "'long_lines')", (int(time.time()), S))
+        db.commit()
+        db.close()
+        stage("validator", "finish", "sonnet", "high", "--outcome", "long_lines")
+        run("exhausted", "--slice", S)
+        step(cr.exhausted_read(sd, S) and not cr.exhausted_read(sd, "s-other001"), "the offer gate sees exhausted")
+        step(run("reopen", "--slice", S, "--step", "3").get("code") == "not_top_step", "only the top step reopens")
+        r = run("reopen", "--slice", S, "--step", "4")
+        n = run("next", "--slice", S)
+        seen = run("seen", "--slice", S)
+        step(r.get("next_step") == 4 and (n.get("do"), n.get("step"), n.get("model"), n.get("effort")) ==
+             ("coder", 4, "opus", "max") and (seen["status"], seen["failures"]) == ("failed", 3) and
+             not cr.exhausted_read(sd, S), "reopen: step 4 given back on the step's own model, no longer exhausted")
+        step(run("reopen", "--slice", S, "--step", "3").get("code") == "step_was_run", "a real try stays used")
+        run("attempt", *at, "--step", "4", *me("opus", "max"))
+        run("usage", *at, "--role", "coder", *me("opus", "max"), "--mn", "2", "--en", "5", "--tokens", "9",
+            "--seconds", "9")
+        run("failure", "--slice", S, "--step", "4", *me("opus", "max"), "--cause", "wrong_output")
+        step(run("reopen", "--slice", S, "--step", "4").get("code") == "step_was_run" and
+             run("next", "--slice", S).get("do") != "hand_over" and run("seen", "--slice", S)["next_step"] == 5,
+             "the normal limit holds after a real try at the step")
+    finally:
+        if old is None:
+            os.environ.pop("QNX_LADDER", None)
+        else:
+            os.environ["QNX_LADDER"] = old
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dir", required=True)
@@ -730,6 +796,7 @@ def main():
         test_app(d)
         test_wake(d)
         test_stages(d)
+        test_lost(d)
         test_chat(d)
         test_brokers(d)
     except Exception as e:

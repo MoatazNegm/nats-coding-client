@@ -194,6 +194,14 @@ validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bu
    - **3 or fewer non-critical**: the **same coder**, kept waiting with its context, fixes them; the validator checks
      again.
    - **No bug**: go on.
+4b. (1.12.3) **A coder or validator that died with no result** (context overflow, crash, silence) used up no step:
+   `./app.sh records lost --slice S --step K --model M --effort E --cause CODE [--role validator]` (M, E: what ran),
+   then start a new one at the SAME step, on the step's own model and effort, never a lower one. Never record it with
+   `records failure`, and always record every run (`records usage`) with the model and effort that really ran: a
+   failure after a coder below the step is refused (`step_not_run`). Twice in a row at one step: use a leaner agent
+   type or a smaller context, and tell your operator. A step already used up this way (or by a lower model):
+   `./app.sh records reopen --slice S --step K`, on your operator's or manager's word.
+   An `exhausted` slice is never claimed again: its offers go unanswered.
 4a. (1.6.6) **The coder says `NOT_REPRODUCIBLE`** (the problem does not happen; no code is needed): record its run
    (`records usage`), then make sure once: record the next attempt one step up the ladder (`records attempt ... --step
    K+1`) and start a NEW coder there, told nothing of the first one's finding. It says `NOT_REPRODUCIBLE` too: end the
@@ -281,7 +289,7 @@ about the slice you hold. `./app.sh chat list --open` shows what waits on you (t
 | No broker connected and registered (1.12.0: none of the list) | 5 min | Tell your operator once; keep working. |
 | One broker of several not connected (`health` `brokers`) | 1 day | Its tasks' messages wait for it; tell your operator once. |
 | No `alive` | 65 min | Master down: tell your operator once; finish the task, keep the result. |
-| A silent subagent | 20 min | Replace it one step up. |
+| A silent subagent | 20 min | Replace it: with no result, `records lost` and the same step (section 4, step 4b). |
 
 No `alive` and no offers: the master is down. `alive` with no offers: the master is up and has no work for you.
 

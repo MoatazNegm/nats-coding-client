@@ -75,7 +75,7 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
 import client_dr  # noqa: E402  (1.4.0) a delegated standby master
 import client_chat  # noqa: E402  (1.8.0) free chat with the masters through the broker
-from client_records import slice_of, bar_add, barred_read  # noqa: E402  (coder 1.6) slices this client is barred from
+from client_records import slice_of, bar_add, barred_read, exhausted_read  # noqa: E402  (coder 1.6) slices this client is barred from
 from qnx_common import RESULT_TTL  # noqa: E402
 import client_brokers as cb  # noqa: E402  (1.12.0) the list of brokers: every one at the same time
 
@@ -891,6 +891,9 @@ class Client:
         if slice_of(tid) in barred_read(self.dir):            # (coder 1.6) a barred slice: never answered at all
             self.log("offer", tid, "not answered: its slice", slice_of(tid), "is barred here")
             return None
+        if exhausted_read(self.dir, slice_of(tid)):           # (1.12.3) exhausted here: never answered, so never
+            self.log("offer", tid, "not answered: the records name its slice", slice_of(tid), "exhausted")
+            return None                                       # assigned to this client again (records reopen)
         w = o.get("window")
         w = min(max(float(w), 0.0), 60.0) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
         busy = self.st["running"] is not None

@@ -11,6 +11,17 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## A dead helper uses no ladder step; an exhausted slice is left alone (1.12.3)
+
+- `./app.sh records lost --slice S --step K --model M --effort E --cause CODE [--role coder|validator]`: a helper gave
+  no result. No failure; `next` asks for the same step again.
+- `records attempt` refuses a model or effort below the step (`below_step`); `records failure` refuses a coder that
+  ran below it (`step_not_run`) and a no-result cause (`not_a_failure`); it records what `records usage` says ran.
+- `./app.sh records reopen --slice S --step K`: gives back the highest failed step, only when its cause says no result
+  or the coder that ran was below the step. The old rows move to the table `voided`.
+- The offers of a slice the records name `exhausted` are never answered, so the broker does not assign it here. A
+  master that already noted `exhausted` needs `./app.sh records reopen --slice S --cid CID` too (master 1.15.11).
+
 ## A device path is never renamed over (1.12.2)
 
 A write to a path that is a device or a pipe (`records totals --out /dev/null`, a state or pid file that links to it) goes into the device; before, the temporary file was renamed over it and `/dev/null` became a plain mode 600 file (`git fetch`: "bad config line 1 in file /dev/null").
@@ -147,7 +158,7 @@ then `./app.sh keylist send`. For a lab client the master makes a throwaway key 
 | `notices [TASK_ID] [--last N]` | (1.6.0) the master's notices this client accepted, decoded data only, one JSON line each (a session's passwords are not printed) |
 | `health` | (1.6.0) one JSON line: `client_running`, `connected`, `registered`, `last_alive_ago_s`, `master_down`, `broker_down` (null when the client does not run); (1.12.0) with several brokers also `brokers` (each one), and `broker_down` only when NO broker is up and registered |
 | `brokers list\|add tls://HOST:PORT\|remove tls://HOST:PORT\|refresh` | (1.12.0) the list of brokers this client connects to, all at once: see "Independent brokers (1.12.0)" |
-| `records seen\|attempt\|failure\|exhausted\|bar\|done\|event\|query\|usage\|totals ...` | (1.6.0) the client supervisor's records keyed by slice ID: one JSON line each (`tools/client_records.py --help`); `usage` one subagent run's tokens and seconds, `totals` the slice's done stats and its `done:` code |
+| `records seen\|attempt\|failure\|exhausted\|lost\|reopen\|bar\|done\|event\|query\|usage\|totals ...` | (1.6.0) the client supervisor's records keyed by slice ID: one JSON line each (`tools/client_records.py --help`); `usage` one subagent run's tokens and seconds, `totals` the slice's done stats and its `done:` code |
 
 ### A fixer behind the client (apps 1.2.0)
 
