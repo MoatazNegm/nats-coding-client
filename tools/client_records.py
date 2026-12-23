@@ -457,6 +457,15 @@ BRIEF_DO = {"skill": "read the change (diff=FILE in the line) and the changed ru
             "restart_failed": "run ./app.sh restart and read its output; if it fails, tell your operator the error"}
 
 
+def brief_forget(sd, topics):
+    """The once-said keys of these topics are forgotten (the situation changed: the same words are news again)."""
+    p = os.path.join(sd, BRIEF_FILE)
+    b = read_json(p)
+    if b and b.get("said"):
+        b["said"] = [k for k in b["said"] if k.split(":", 1)[0] not in topics]
+        write_json(p, b, mode=0o600)
+
+
 def brief_add(sd, topic, key, line, once=False):
     """One brief item; an open one of the same topic and key is not added again; once: never again (news that does
     not change by itself is said one time)."""
