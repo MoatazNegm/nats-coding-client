@@ -457,14 +457,25 @@ BRIEF_DO = {"skill": "read the change (diff=FILE in the line) and the changed ru
             "restart_failed": "run ./app.sh restart and read its output; if it fails, tell your operator the error"}
 
 
-def brief_add(sd, topic, key, line):
+def brief_add(sd, topic, key, line, once=False):
+    """One brief item; an open one of the same topic and key is not added again; once: never again (news that does
+    not change by itself is said one time)."""
     p = os.path.join(sd, BRIEF_FILE)
     b = read_json(p) or {"items": [], "n": 0}
+    key = str(key)
+    if len(key) > 60:
+        import hashlib
+        key = key[:51] + "-" + hashlib.sha256(key.encode()).hexdigest()[:8]
     if any(i["topic"] == topic and i["key"] == key and not i.get("done") for i in b["items"]):
         return False
+    said = b.setdefault("said", [])
+    if once and "%s:%s" % (topic, key) in said:
+        return False
+    if once:
+        b["said"] = (said + ["%s:%s" % (topic, key)])[-300:]
     b["n"] += 1
     b["items"] = [i for i in b["items"] if not i.get("done") or time.time() - i.get("done_at", 0) < 86400][-200:]
-    b["items"].append({"id": b["n"], "at": int(time.time()), "topic": topic, "key": str(key)[:60],
+    b["items"].append({"id": b["n"], "at": int(time.time()), "topic": topic, "key": key,
                        "line": re.sub(r"[^A-Za-z0-9 _.:/,=()+#@-]", "", str(line))[:200]})
     write_json(p, b, mode=0o600)
     return True

@@ -1285,14 +1285,17 @@ class Client:
                     cr.brief_add(self.dir, "skill", w[2].split("..")[-1][:12],
                                  "the skill changed: diff=%s; read it and the changed rules" % diff)
                 elif w[0] == "SKIPPED" and len(w) >= 3 and w[2] not in CONTAINER_SKIPS:
-                    cr.brief_add(self.dir, "skill_skipped", w[2], "the skill update was skipped: %s" % " ".join(w[2:]))
+                    cr.brief_add(self.dir, "skill_skipped", " ".join(w[2:]), "the skill update was skipped: %s" % " ".join(w[2:]),
+                                 once=True)
                 elif w[0] == "APP_UPDATED" and len(w) >= 2:
                     ch["restart"] = w[1].split("..")[-1][:12]
                 elif w[0] == "APP_SKIPPED" and len(w) >= 2 and (w[1] not in CONTAINER_SKIPS or asked):
                     # in a container the operator updates the host clone; after the master's update notice the
                     # operator must know now: until then this client gets no go-ahead
-                    cr.brief_add(self.dir, "app_skipped", w[1], "the app update was skipped%s: %s" % (
-                        " (the master asked for it: no go-ahead until the update)" if asked else "", " ".join(w[1:])))
+                    cr.brief_add(self.dir, "app_skipped", " ".join(w[1:]) + (" asked" if asked else ""),
+                                 "the app update was skipped%s: %s" % (
+                        " (the master asked for it: no go-ahead until the update)" if asked else "", " ".join(w[1:])),
+                        once=True)
             if asked:
                 try:
                     os.replace(self.p("update_needed.json"), self.p("update_needed.done.json"))
