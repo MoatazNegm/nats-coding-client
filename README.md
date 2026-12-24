@@ -2,14 +2,26 @@
 
 A client connects to the broker with the key file it got from the user, pins the broker's certificate authority
 and the master's public key (both are inside the key file), announces its coded capabilities and repeats the
-announce while connected (every announce is a new signed envelope), answers the broker's offers (`ready` when idle,
+announce while connected (every announce is a new signed envelope), answers the broker's offers (`ready` when it holds fewer tasks than its capacity, by default when idle,
 `busy` with the length of its queue), takes
-tasks (only ones signed by the master), keeps its own first-in-first-out queue on disk, runs one task at a time
+tasks (only ones signed by the master), keeps its own first-in-first-out queue on disk, runs one task at a time (`QNX_CAPACITY`: more)
 and sends signed results. A task with code (the client announces `repo`; git is in the image) names a PUBLIC temp git
 repo: the client clones it at the signed commit, its runner works in it, the client scans the change and publishes it
 as ONE commit in its OWN public result repo, and returns only that repo's name. This app is the `nats-role-client` skill (commit in `docs/SKILL-COMMIT`, full text in
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
+
+## Two tasks at once: the capacity (1.15.0)
+
+`QNX_CAPACITY=N` in `config.env` (1 to 4, default 1; restart after a change) lets the client run N tasks at the same
+time. It answers an offer while it holds fewer than N tasks (one offer in hand at a time, as before) and announces
+itself again when a task starts and there is still room, so a waiting task is offered at once. Each task has its own
+folder, repo, runner (gate), go-ahead, hand-over, deadline, records and result; the end, withdraw or failure of one leaves
+the others running. Two rounds of one slice never run together. The masters' allowance still rules: set N no higher than
+they allow. A `withdraw` with `over_capacity` puts the client back to one task at a time for 30 minutes. `records wake`
+lists the tasks in work under `tasks` when there is more than one; `./app.sh queue`, `./app.sh check` and `status.json`
+(`running`, `more`, `capacity`) show them. After a restart every task that ran comes first in the queue. With 1
+everything is as before.
 
 ## Script first; the timed chores and the brief (1.14.0)
 
@@ -48,7 +60,8 @@ A write to a path that is a device or a pipe (`records totals --out /dev/null`, 
 ## The coder rules (coder client 1.5.0)
 
 - **Only a free client competes.** The broker offers each task of the coder master to every capable client. This
-  client answers an offer only when it is free (nothing runs, nothing waits, no other offer in hand); the first free
+  client answers an offer only when it is free (nothing runs, nothing waits, no other offer in hand; 1.15.0: fewer
+  tasks held than `QNX_CAPACITY`); the first free
   client that answers wins the task. A busy client does not answer at all (`QNX_READY_ONLY=1`, the default), so the
   broker never queues a task on it; when no client is free the task waits at the broker, and this client announces
   itself at once when it has finished a task, so a waiting task is offered again straight away. `QNX_READY_ONLY=0`
@@ -410,7 +423,7 @@ without `net`, its own tenant with the same master keys) with its OWN dispatcher
   2 s apart). So one broker alone that is away for longer than a minute and then refuses the key stops the client, as
   1.11 did. An entry parked as the same broker as another does not count. The start fails (exit 4) only when no broker
   of the list can be connected.
-- **Busy as a whole** (decision B): one running task, one queue and one offer in hand for ALL brokers. While a task of
+- **Busy as a whole** (decision B): one capacity (`QNX_CAPACITY`, default one running task), one queue and one offer in hand for ALL brokers. While a task of
   broker X is in hand (or X's offer is answered ready) no other broker's offer is answered, so that broker holds its
   task. When the offer in hand ends with no task, the brokers passed over meanwhile get an announce at once; when a task
   ends, every broker does. With several brokers, a `grant` that is not for the offer in hand (another `q`, or the same

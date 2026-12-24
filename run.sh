@@ -23,7 +23,7 @@ case "$1" in
           --offer-hold "${QNX_OFFER_HOLD:-10}" --patch-max-mb "${QNX_PATCH_MAX_MB:-8}" --fixer "${QNX_FIXER:-auto}" --fix-owner "${QNX_FIX_OWNER:-}" --fix-host "${QNX_FIX_HOST:-github.com}"
           --repo-allow "${QNX_REPO_ALLOW:-https://,ssh://,git://}" --result-root "${QNX_RESULT_ROOT:-}" --result-url-base "${QNX_RESULT_URL_BASE:-}"
           --publish-cmd "${QNX_PUBLISH_CMD:-}" --unpublish-cmd "${QNX_UNPUBLISH_CMD:-}" --result-keep-days "${QNX_RESULT_KEEP_DAYS:-7}" --runner-env "${QNX_RUNNER_ENV:-}"
-          --reply "${QNX_REPLY:-pr}" --pr-cmd "${QNX_PR_CMD:-}" --ready-only "${QNX_READY_ONLY:-1}")
+          --reply "${QNX_REPLY:-pr}" --pr-cmd "${QNX_PR_CMD:-}" --ready-only "${QNX_READY_ONLY:-1}" --capacity "${QNX_CAPACITY:-1}")
     [ -n "$QNX_TERMS_FILE" ] && args+=(--terms-file "$QNX_TERMS_FILE")
     [ "$QNX_NO_RELEASE_CHECK" = "1" ] && args+=(--no-release-check)
     ns true || { FAILED=1; finish start; }

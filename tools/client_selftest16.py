@@ -540,9 +540,9 @@ def test_app(d):
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.14.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.15.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.14.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.15.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_wake(d):

@@ -81,7 +81,7 @@ def main():
                                                      "registered" if b.get("registered") else "NOT registered",
                                                      " (%s)" % b["error"] if b.get("error") else ""))
         print("INFO: in progress: %s; queued: %d; done: %d; results not yet acknowledged: %d" % (
-            st.get("running") or "-", len(st.get("queue", [])), len(st.get("done", [])), len(st.get("outbox", []))))
+            ", ".join(([st["running"]] if st.get("running") else []) + (st.get("more") or [])) or "-", len(st.get("queue", [])), len(st.get("done", [])), len(st.get("outbox", []))))
     else:
         held, hp, _ = lock_holder(os.path.join(a.state_dir, "client.pid"))   # one install, one client: the lock says more
         point(False, "the client runs", "./app.sh start" if not held else

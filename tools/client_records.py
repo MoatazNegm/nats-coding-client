@@ -574,11 +574,11 @@ def notice_counts(sd):
 
 
 def tasks_now(sd, t):
-    """(hand-overs, tasks in work): each tasks/<T>/handoff.json as "T:run"; in work = a hand-over the running client
+    """(hand-overs, ids of the tasks in work): each tasks/<T>/handoff.json as "T:run"; in work = a hand-over the running client
     still holds, with no result.json or giveup.json yet, before its deadline."""
     st = read_json(os.path.join(sd, "state.json")) or {}
     held = st.get("tasks") if isinstance(st.get("tasks"), dict) else {}
-    hand, work = [], 0
+    hand, work = [], []
     try:
         names = sorted(os.listdir(os.path.join(sd, "tasks")))
     except OSError:
@@ -592,7 +592,7 @@ def tasks_now(sd, t):
         dl = h.get("deadline")
         if (tid in held and not os.path.exists(os.path.join(td, "result.json")) and
                 not os.path.exists(os.path.join(td, "giveup.json")) and (not isinstance(dl, int) or t < dl)):
-            work += 1
+            work.append(tid)
     return hand, work
 
 
@@ -645,7 +645,10 @@ def wake(sd, hdir=None, begin=False, t=None):
         if "daily" in why:
             w["daily"] = t
         write_json(os.path.join(sd, WAKE_FILE), w, mode=0o600)
-    return {"wake": bool(why), "why": why, "in_work": work}
+    out = {"wake": bool(why), "why": why, "in_work": len(work)}
+    if len(work) > 1:                                            # (1.15.0) QNX_CAPACITY above 1: each of them is due its
+        out["tasks"] = work                                      # own look, status and answer in this pass
+    return out
 
 
 def run(a):

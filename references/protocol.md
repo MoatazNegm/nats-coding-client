@@ -188,7 +188,7 @@ A receipt that was not delivered is sent again as a new note when its client ann
 (capable = every tag of `needs` is announced and the key is in the applied list). The offer says what the task
 is (`task_id`, `name`, `needs`, the SIZE of a slice) and never holds the task's text, its files or the name of
 its temp repo. A client answers with its own signed envelope bound to that offer: `ready` when nothing
-runs, nothing waits in its own queue and no other offer is in hand; otherwise not ready (`busy` true when a
+runs, nothing waits in its own queue (1.15.0: it holds fewer tasks than its capacity) and no other offer is in hand; otherwise not ready (`busy` true when a
 task runs or waits). The FIRST `ready` wins: the dispatcher sends `grant` (`by: ready`) to that client, then
 the files and the task, and `withdraw` to the others. Answers that come within the tie time (`--offer-tie`,
 `QNX_OFFER_TIE`, default 0.05 s) of the first `ready` count as coming together with it; of those the ring

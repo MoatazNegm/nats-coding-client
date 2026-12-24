@@ -59,11 +59,18 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   changes for you.
 - **Independent brokers** (1.12.0): the client program holds a connection to EVERY broker of its list at once (the key
   file's broker first, then the shared list, section 9) and takes offers from all of them; it is busy as a whole (one
-  task for all brokers), and each task stays on the broker that sent it (its statuses, result and chat go back there;
+  capacity for all brokers), and each task stays on the broker that sent it (its statuses, result and chat go back there;
   while that broker is down they wait and go when it is back). Nothing to choose for you: `./app.sh status T CODE`
   exit 3 means "not sent now, the program sends it again", as before.
-- **One task at a time** (1.6.8): the network lets a client run one coding task at once (its coder and its validator
-  count as one) unless the masters' user allows more. A claim beyond it is stopped by the master (`withdraw` with code
+- **One task at a time, or as many as the capacity** (1.6.8, 1.15.0): the network lets a client run one coding task at
+  once (its coder and its validator count as one) unless the masters' user allows more. The client program takes a new
+  task while it holds fewer than `QNX_CAPACITY` (config, default 1; the operator sets it no higher than the masters
+  allow). **With two or more tasks, everything is per task T**: its own `tasks/<T>/` (repo, `handoff.json`,
+  `done.json`, `result.json`), its own deadline, its own records (`--slice S`), its own coder and validator helpers
+  (put T into the helper's `<ID>` and name T, REPO and BASE in its `request.md`), its own `./app.sh next T`,
+  `stage T`, `notices T` and `status T`. In every pass go through EVERY task in work (`records wake` then lists them
+  under `tasks`): sections 2 to 7 once for each. Never give one helper two tasks, never mix two repos, never hold one
+  task back for the other; a `withdraw`, `reject`, `drop` or stall of one leaves the others going. A claim beyond it is stopped by the master (`withdraw` with code
   `over_capacity`; the client program stops the gate at once): no failure of yours; the task goes to another client.
 - **You decide, subagents work.** You never code or review. The coder and the client validator each get their rules
   card from `references/cards/` and only the slice, in a fresh context. You pick their model and effort.
@@ -145,12 +152,12 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
    it means NO broker is up and registered; one broker down alone shows only under `brokers`, section 9).
    `master_down` true (no `alive` for 65 minutes): tell your operator once "master down". Keep working either way.
 2. A new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
-   `./app.sh notices T` for new notices on your task (section 5), and `./app.sh notices _master` for an `update`.
+   `./app.sh notices T` for new notices on each of your tasks (section 5), and `./app.sh notices _master` for an `update`.
 3. Your helpers (section 8): read each one's last `status.log` line and every new `result.md`. Two missed lines
    (20 minutes) = stalled: `stop` it, `./app.sh records event --kind stall --slice S --code ROLE`, and ask for a new
    one one step up the ladder (§5.1).
 4. Write one line to your operator log: each running helper with role, step, model and effort.
-5. With a task in work: for each running helper, `./app.sh status T p:ROLE:mN:eN:STEP:aN` (e.g.
+5. With tasks in work: for each task T and each running helper of it, `./app.sh status T p:ROLE:mN:eN:STEP:aN` (e.g.
    `p:coder:m2:e3:fix:a4`). The wake brings you back every 25 to 30 minutes for this (`report`).
 6. End your run. Never wait or sleep inside a pass: what is not done yet waits in your records, the task's folder or
    a helper's folder.

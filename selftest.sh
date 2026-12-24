@@ -9,9 +9,10 @@ st16="$QNX_HOME/selftest-client16-$$"
 stg="$QNX_HOME/selftest-clientgate-$$"
 stdp="$QNX_HOME/selftest-clientdeps-$$"
 stb="$QNX_HOME/selftest-clientbrokers-$$"
+stc="$QNX_HOME/selftest-clientcapacity-$$"
 # However this self-test ends (its last line, Ctrl-C, a TERM from a time limit, a closed terminal): its throwaway directory
 # is removed here. A stopped self-test ends with exit code 130 (INT), 143 (TERM) or 129 (HUP).
-cleanup() { trap '' INT TERM HUP; rm -rf "$QNX_HOME/selftest-skillmd-$$"; rm -rf "$st" "$st16" "$stg" "$stb" "$stdp"; }
+cleanup() { trap '' INT TERM HUP; rm -rf "$QNX_HOME/selftest-skillmd-$$"; rm -rf "$st" "$st16" "$stg" "$stb" "$stdp" "$stc"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 # Part 0: docs/SKILL.md (the skill this app is built on) still fits the skill format. Needs nothing.
 sk="$QNX_HOME/selftest-skillmd-$$/nats-role-client"; mkdir -p "$sk" && cp docs/SKILL.md "$sk/"   # the check wants the skill's own directory name
@@ -31,4 +32,7 @@ rm -rf "$stb"
 # Part 5 (1.12.1): installed dependencies never enter a result. No broker.
 if "$PY" tools/client_selftest_deps.py --dir "$stdp"; then ok "client result dependencies self-test (no broker needed)"; else bad "client result dependencies self-test (lines above)"; fi
 rm -rf "$stdp"
+# Part 6 (1.15.0): two tasks at once (QNX_CAPACITY); capacity 1 as before. No broker.
+if "$PY" tools/client_selftest_capacity.py --dir "$stc"; then ok "client capacity self-test (no broker needed)"; else bad "client capacity self-test (lines above)"; fi
+rm -rf "$stc"
 finish selftest

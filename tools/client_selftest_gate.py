@@ -70,8 +70,9 @@ class Run:
                 for t in (rl, sv, rt):
                     if t and not t.done():
                         t.cancel()
-                if self.cl.proc and self.cl.proc.returncode is None:
-                    self.cl.proc.kill()
+                for proc in self.cl.procs.values():
+                    if proc.returncode is None:
+                        proc.kill()
         asyncio.run(main())
         return self.cl.st["done"].get(self.tid) or {}
 
@@ -224,7 +225,7 @@ def test_withdraw(d):
 
     done = r.go(sup)
     step(done.get("outcome") == "withdrawn" and not r.cl.st["outbox"] and "claim_timeout" not in r.states() and
-         r.t_end - at["t"] < 0.6 and r.cl.proc.returncode is not None,
+         r.t_end - at["t"] < 0.6 and r.cl.procs[r.tid].returncode is not None,
          "withdraw while the gate waits for go: the client stops it at once (no result, no claim_timeout)")
     r2 = Run(d, "drop", limit=8.0)
 

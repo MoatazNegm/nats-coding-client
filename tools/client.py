@@ -6,7 +6,8 @@ The coder rules (coder client 1.5):
   detail and the NAME of a temporary git repo with the code. No code goes through the broker.
 - Clients compete: the broker offers the task to every capable client; a client answers ONLY when it is free
   (nothing runs, nothing waits, no other offer in hand), and the first free client that answers wins it. A busy
-  client does not answer at all (--ready-only, QNX_READY_ONLY=1, the default), so the broker never queues a task on
+  client (1.15.0: one that holds as many tasks as its capacity, --capacity, QNX_CAPACITY, default 1)
+  does not answer at all (--ready-only, QNX_READY_ONLY=1, the default), so the broker never queues a task on
   it: when no client is free the task waits at the broker (held, no_answer) and is offered again on the next
   announce. A client announces at once when it has finished a task.
 - The winner is busy until it has finished. Its reply is a PULL REQUEST to the master's temp repo (--reply pr,
@@ -15,7 +16,7 @@ The coder rules (coder client 1.5):
   the signed result names only {url: the master's temp repo, ref: pull/N/head, head: the commit}.
 
 run           connect with the key file from the user, announce, answer the broker's offers (ready when idle),
-              take tasks, keep the own queue on disk, run one task at a time, send signed results; for a
+              take tasks, keep the own queue on disk, run one task at a time (QNX_CAPACITY: more), send signed results; for a
               task with code: clone the temp git repo the signed task names, let the runner work in
               it, scan the runner's change for secrets (deny list by name and by content, links), and only
               then put the work into this client's OWN temp repo (public) and name that repo in the result
@@ -112,6 +113,8 @@ STATUS_CODE_RE = re.compile(r"^(claim|ack:reject|drop:ambiguous|exhausted|not_re
                             # (1.7.0) a stage of the work, for the master's stage engine (client_records.STAGE_RE)
                             r"|st:(?:coder|validator):(?:start|finish):r[0-9]{1,4}:i[0-9]{1,3}:m[A-Za-z0-9_.-]{1,16}"
                             r":e[A-Za-z0-9_.-]{1,12}(?::o[a-z][a-z0-9_]{0,15})?)$")
+CAPACITY_MAX = 4          # (1.15.0) the most tasks one client runs at the same time (QNX_CAPACITY)
+OVER_CAPACITY_S = 1800    # after a withdraw over_capacity: one task at a time for this long
 SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
 ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a directory of spool/ (as ID_RE: no dot)
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
@@ -339,14 +342,20 @@ class Client:
                 self.terms = sha256hex(f.read())             # announcing this hash is the acceptance (18.3)
         self.st = read_json(self.p("state.json")) or {"queue": [], "running": None, "tasks": {}, "done": {},
                                                       "outbox": {}, "seen": {}, "sessions": {}}
+        # (1.15.0) capacity: how many tasks run at the same time here (QNX_CAPACITY, default 1). `running` is the first
+        # of them, as ever; `more` holds the others (always empty with capacity 1).
+        self.capacity = max(1, min(CAPACITY_MAX, int(getattr(a, "capacity", 1) or 1)))
+        self.over_until = 0                                   # the master said over_capacity: one task until then
+        self.st.setdefault("more", [])
         self.st.setdefault("waiting", {})                     # task id -> {since, result}: tasks that wait for a fixer
         self.st.setdefault("progress", {})                    # task id -> {note, at}: the fixer's last progress line
-        if self.st["running"]:                                # a task cut off by a restart runs again first
-            self.st["queue"].insert(0, self.st["running"])
-            self.st["running"] = None
+        if self.running():                                    # tasks cut off by a restart run again first
+            self.st["queue"][:0] = self.running()
+            self.st["running"], self.st["more"] = None, []
         self.guard = ReplayGuard(self.st["seen"])
         self.seq = SeqStore(self.p("seq.json"))
-        self.left, self.auth_errors, self.proc, self.cancelled = False, 0, None, set()
+        self.left, self.auth_errors, self.procs, self.cancelled = False, 0, {}, set()
+        self.slots = set()                                    # (1.15.0) the asyncio tasks of the tasks that run
         self.info = {"cid": self.cid, "connected": False, "registered": False, "announces": 0, "refused": "",
                      "started": now(), "down_since": now()}   # (1.6) since when not connected or not registered
         # The status file says "not connected, not registered" from the first moment of this run, before the broker
@@ -368,7 +377,8 @@ class Client:
         elif not self.info.get("down_since"):
             self.info["down_since"] = now()
         write_json(self.p("state.json"), self.st)
-        write_json(self.p("status.json"), dict(self.info, running=self.st["running"], queue=self.st["queue"],
+        write_json(self.p("status.json"), dict(self.info, running=self.st["running"], more=self.st["more"],
+                                               capacity=self.capacity, queue=self.st["queue"],
                                                offer=(self.offer or {}).get("task_id", ""),
                                                done=sorted(self.st["done"]), outbox=sorted(self.st["outbox"]),
                                                pid=os.getpid(), written=int(time.time())))
@@ -468,8 +478,34 @@ class Client:
                                             "down_since": s.down_since} for s in ss}
         self.save()
 
+    def running(self):
+        """(1.15.0) The tasks that run now, at most `capacity` of them (one with the default)."""
+        return ([self.st["running"]] if self.st["running"] else []) + list(self.st.get("more") or [])
+
     def holding(self):
-        return ([self.st["running"]] if self.st["running"] else []) + list(self.st["queue"])
+        return self.running() + list(self.st["queue"])
+
+    def room(self):
+        """(1.15.0) How many tasks may be held now: the capacity; 1 for a while after the master's over_capacity."""
+        return 1 if time.time() < self.over_until else self.capacity
+
+    def busy(self):
+        return len(self.running()) >= self.room()
+
+    def full(self):
+        return len(self.holding()) >= self.room()
+
+    def slot_take(self, tid):
+        if self.st["running"] is None:
+            self.st["running"] = tid
+        else:
+            self.st["more"].append(tid)
+
+    def slot_free(self, tid):
+        if tid in self.st["more"]:
+            self.st["more"].remove(tid)
+        elif self.st["running"] == tid:
+            self.st["running"] = self.st["more"].pop(0) if self.st["more"] else None
 
     # ---------- connection and announce ----------
     async def run(self):
@@ -498,7 +534,8 @@ class Client:
         up = [s for s in self.ordered() if s.up]
         self.log("client up: connected to", ", ".join((s.nc.connected_url.netloc if getattr(s.nc, "connected_url", None)
                                                        else s.host) for s in up), "as", self.cid, "capabilities",
-                 ",".join(self.caps), "queue", len(self.st["queue"]), "running", self.st["running"] or "-",
+                 ",".join(self.caps), "queue", len(self.st["queue"]), "running", ",".join(self.running()) or "-",
+                 *(["capacity", self.capacity] if self.capacity > 1 else []),
                  *(["brokers up", "%d of %d" % (len(up), len(self.sessions))] if self.multi() else []))
         write_pid(self.p("client.pid"))                   # number + start time: the identity test of every reader
         for sg in (signal.SIGTERM, signal.SIGINT):
@@ -510,12 +547,13 @@ class Client:
                  asyncio.ensure_future(self.chores_loop())]
         self.wake.set()
         await self.stop.wait()
-        for t in tasks + [s.task for s in self.ordered() if s.task]:
+        for t in tasks + list(self.slots) + [s.task for s in self.ordered() if s.task]:
             t.cancel()
-        if self.proc and self.proc.returncode is None:
-            self.proc.kill()
+        for proc in self.procs.values():
+            if proc.returncode is None:
+                proc.kill()
         self.log("stop: leaving the broker%s; queue kept on disk:" % ("s" if self.multi() else ""), len(self.st["queue"]),
-                 "running:", self.st["running"] or "-")
+                 "running:", ",".join(self.running()) or "-")
         self.left = True
         await asyncio.gather(*(self.close_session(s, leave=True) for s in self.ordered()))
         self.info.update(connected=False, registered=False)
@@ -852,7 +890,7 @@ class Client:
                 return self.offer_withdrawn(loads(msg.data), broker)
             elif what == "busy":                              # (the question of a broker before the offers)
                 q = loads(msg.data).get("q", "")
-                out = self.sealed("busy", {"re": str(q)[:64], "busy": self.st["running"] is not None,
+                out = self.sealed("busy", {"re": str(q)[:64], "busy": self.busy(),
                                            "queued": len(self.st["queue"])})
             elif what == "file":
                 c = check_chunk(loads(msg.data))
@@ -884,10 +922,10 @@ class Client:
             await msg.respond(out)
 
     def take_offer(self, o, broker=None):
-        """The broker offers a task to every capable client at once. 'ready' = nothing runs, nothing waits in the
-        own queue and no other offer is in hand; the first ready client gets the task. A ready answer holds
+        """The broker offers a task to every capable client at once. 'ready' = fewer tasks held (running or in the
+        own queue) than the capacity (1.15.0; default 1: nothing runs, nothing waits) and no other offer is in hand; the first ready client gets the task. A ready answer holds
         this client for that offer until the grant, the withdraw, or the end of the offer's time.
-        (1.12.0) The client is busy as a whole: the offers of EVERY broker meet these same checks (one running task,
+        (1.12.0) The client is busy as a whole: the offers of EVERY broker meet these same checks (one capacity,
         one queue, one offer in hand, whichever broker it came from); an offer is told apart by its broker and q."""
         if not isinstance(o, dict):
             raise Refused("bad_offer")
@@ -902,23 +940,26 @@ class Client:
         if (read_json(self.p("chores.json")) or {}).get("restart"):   # (1.14.0) updated: no new task before the restart
             self.log("offer", tid, "not answered: the client restarts for its update once its tasks are done")
             return None
+        if slice_of(tid) in [slice_of(t) for t in self.running()] and self.room() > 1:   # (1.15.0) the records are per
+            self.log("offer", tid, "not answered: a task of its slice", slice_of(tid), "runs here")   # slice: one round
+            return None                                                                               # at a time
         w = o.get("window")
         w = min(max(float(w), 0.0), 60.0) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
-        busy = self.st["running"] is not None
+        busy, full = self.busy(), self.full()
         other = bool(self.offer and self.offer["until"] > time.time() and
                      (self.offer["q"] != q or self.offer.get("broker") != broker))
-        ready = not busy and not self.st["queue"] and not other and not self.left
+        ready = not full and not other and not self.left
         if ready:
             self.offer = {"q": q, "task_id": tid, "until": time.time() + w + self.a.offer_hold, "granted": False,
                           "broker": broker}
             self.save()
         elif self.a.ready_only:                               # (coder 1.5) a client that is not free does not answer:
-            if broker and other and not busy and not self.st["queue"]:
+            if broker and other and not full:
                 self.passed.add(broker)                       # (1.12.0) told again when that offer ends with no task
             self.log("offer", tid, "not answered (coder rule: only a free client competes;",   # the broker never
-                     "busy" if busy or self.st["queue"] else "another offer in hand", ")" + where)   # queues it here
+                     "busy" if full else "another offer in hand", ")" + where)   # queues it here
             return None
-        self.log("offer", tid, "answered", "ready" if ready else ("busy" if busy or self.st["queue"] else "not ready (another offer in hand)"))
+        self.log("offer", tid, "answered", "ready" if ready else ("busy" if full else "not ready (another offer in hand)"))
         return self.sealed("offer_answer", {"re": q, "task_id": tid, "ready": ready, "busy": busy,
                                             "queued": len(self.st["queue"])})
 
@@ -934,7 +975,7 @@ class Client:
         # broker alone: every grant is taken, as before (1.11 never checked it).
         mine = bool(self.offer and self.offer["q"] == q and self.offer.get("broker") == broker)
         if self.multi() and not mine and not (str(g.get("by", "")) == "round_robin" and not self.a.ready_only):
-            busy = self.st["running"] is not None or bool(self.st["queue"])
+            busy = self.full()
             other = bool(self.offer and self.offer["until"] > time.time())
             if busy or other:
                 self.log("grant", tid, "refused: not for the offer in hand (%s)" % ("busy" if busy else "another offer in hand") +
@@ -1013,11 +1054,11 @@ class Client:
                 raise Refused("bad_task")
             if slice_of(tid) in barred_read(self.dir):          # (coder 1.6) dropped here, or told to drop it
                 raise Refused("barred", slice_of(tid))
-            if tid in self.st["done"] or tid == self.st["running"] or tid in self.st["queue"]:
+            if tid in self.st["done"] or tid in self.holding():
                 self.move_task(tid, broker)
             if tid in self.st["done"]:
                 state = "done"
-            elif tid == self.st["running"]:
+            elif tid in self.running():
                 state = "started"
             elif tid in self.st["queue"]:
                 state, place = "queued", self.st["queue"].index(tid) + 1
@@ -1053,7 +1094,7 @@ class Client:
                 self.st["tasks"][tid] = dict({"env": env}, **({"broker": broker} if broker else {}))
                 if self.offer and self.offer["task_id"] == tid:             # the granted task is here
                     self.offer = None
-                idle = self.st["running"] is None and not self.st["queue"]
+                idle = not self.full()
                 self.st["queue"].append(tid)                                # the client's own queue, first in first out
                 state, place = ("started", 0) if idle else ("queued", len(self.st["queue"]))
                 self.save()
@@ -1152,6 +1193,10 @@ class Client:
             else:
                 self.log("repo_received for", tid, ": this client holds no result repo of it (removed already)")
         elif typ == "withdraw":
+            if d.get("code") == "over_capacity" and self.capacity > 1:      # (1.15.0) the masters allow fewer tasks
+                self.over_until = time.time() + OVER_CAPACITY_S             # than QNX_CAPACITY: no churn of claims
+                self.log("over_capacity: the masters' allowance is below QNX_CAPACITY=%d: one task at a time for %d "
+                         "minutes" % (self.capacity, OVER_CAPACITY_S // 60))
             self.cancel_task(tid)
             self.status_forget(tid)
         elif typ == "got":                                                  # (1.6.7) the master has this status
@@ -1189,10 +1234,11 @@ class Client:
         if tid in self.st["queue"]:
             self.st["queue"].remove(tid)
             self.st["tasks"].pop(tid, None)
-        elif tid == self.st["running"]:
+        elif tid in self.running():
             self.cancelled.add(tid)
-            if self.proc and self.proc.returncode is None:
-                self.proc.kill()
+            proc = self.procs.get(tid)                        # this task's own runner; the others go on
+            if proc and proc.returncode is None:
+                proc.kill()
 
     def record_notice(self, tid, env):
         """(coder 1.6) Every accepted notice, its signed envelope as it came, one line in notices/<task>.jsonl (mode
@@ -1314,7 +1360,7 @@ class Client:
             ch.pop("restart_tried", None)
             cr.brief_add(self.dir, "restart_failed", str(tried.get("new") or "app"), "the app restart after its update "
                          "did not happen: run ./app.sh restart and read its output")
-        if ch.get("restart") and not self.st["queue"] and not self.st["running"]:
+        if ch.get("restart") and not self.holding():
             new = ch.pop("restart")
             if os.environ.get("QNX_SELF_RESTART", "1") != "0":
                 ch["restart_tried"] = {"new": new, "pid": os.getpid(), "at": now()}
@@ -1337,29 +1383,47 @@ class Client:
                            stderr=subprocess.STDOUT, timeout=900, env=env)
         return r.stdout.decode("utf-8", "replace")
 
-    # ---------- the own queue: one task in progress at a time ----------
+    # ---------- the own queue: at most `capacity` tasks in progress at a time (1.15.0; default 1) ----------
     async def worker(self):
         while True:
             await self.wake.wait()
             self.wake.clear()
-            while self.st["queue"]:
+            while self.st["queue"] and len(self.running()) < self.capacity:
                 tid = self.st["queue"].pop(0)
-                self.st["running"] = tid
+                self.slot_take(tid)
                 self.save()
-                try:
-                    await self.run_task(tid)
-                except Exception:
-                    self.log("error", traceback.format_exc()[-600:])
-                self.st["running"] = None
-                self.keep_broker(tid, self.st["done"].get(tid))     # (1.12.0) the done record keeps the task's broker
-                self.st["tasks"].pop(tid, None)
-                self.st["sessions"].pop(tid, None)
-                self.save()
-                if self.a.ready_only and not self.st["queue"]:
-                    self.passed = set()                        # (1.12.0) every broker is told now
-                    await self.announce()                      # (coder 1.5) free again: the broker tries its held tasks
-                else:                                          # now (announce also sends the outbox)
-                    await self.flush_outbox()
+                t = asyncio.ensure_future(self.one_task(tid))
+                self.slots.add(t)
+                t.add_done_callback(self.slots.discard)
+                if self.a.ready_only and self.capacity > 1 and not self.full():
+                    self.passed = set()                        # still room beside this task: the brokers offer their
+                    try:                                       # held tasks again at once
+                        await self.announce()
+                    except Exception:
+                        self.log("error", traceback.format_exc()[-600:])
+
+    async def one_task(self, tid):
+        """One slot: the task from its start to its result; then the slot is free and the queue goes on. A stop of the
+        client cancels it: the task stays in `running` on disk and runs again after the restart."""
+        try:
+            await self.run_task(tid)
+        except Exception:
+            self.log("error", traceback.format_exc()[-600:])
+        self.slot_free(tid)
+        self.procs.pop(tid, None)
+        self.keep_broker(tid, self.st["done"].get(tid))        # (1.12.0) the done record keeps the task's broker
+        self.st["tasks"].pop(tid, None)
+        self.st["sessions"].pop(tid, None)
+        self.save()
+        try:
+            if self.a.ready_only and not self.st["queue"]:
+                self.passed = set()                            # (1.12.0) every broker is told now
+                await self.announce()                          # (coder 1.5) free again: the broker tries its held tasks
+            else:                                              # now (announce also sends the outbox)
+                await self.flush_outbox()
+        except Exception:
+            self.log("error", traceback.format_exc()[-600:])
+        self.wake.set()                                        # the next one of the queue
 
     async def run_task(self, tid):
         task = self.st["tasks"][tid]["env"]["data"]
@@ -1414,15 +1478,15 @@ class Client:
         if res is None and tid not in self.cancelled:
             rf = self.p("tasks", tid, "result.json")
             try:
-                self.proc = await asyncio.create_subprocess_exec(*(shlex.split(self.a.runner) + [self.p("tasks", tid)]), env=env)
-                rc = await asyncio.wait_for(self.proc.wait(), self.a.task_timeout)
+                proc = self.procs[tid] = await asyncio.create_subprocess_exec(*(shlex.split(self.a.runner) + [self.p("tasks", tid)]), env=env)
+                rc = await asyncio.wait_for(proc.wait(), self.a.task_timeout)
                 refusal = runner_refusal(self.p("tasks", tid)) if rc == 0 else None   # (1.6) ended with no result
                 r = read_json(rf) if rc == 0 and not refusal else None
                 ran = rc == 0 and not refusal
                 res = (r["outcome"], r.get("steps", []), r.get("findings", [])) if isinstance(r, dict) and "outcome" in r \
                     else ("error", [], [{"code": "runner_failed"}])
             except asyncio.TimeoutError:
-                self.proc.kill()
+                proc.kill()
                 res = ("error", [], [{"code": "runner_timeout"}])
             except Exception:
                 res = ("error", [], [{"code": "runner_failed"}])
@@ -1494,7 +1558,7 @@ class Client:
         """(phase code, the automatic line) of a task as this client holds it."""
         if tid in self.st["waiting"]:
             return "waiting_fixer", "working, no result yet"
-        if tid == self.st["running"]:
+        if tid in self.running():
             return "running", "the runner works on it, no result yet"
         if tid in self.st["queue"]:
             return "queued", "queued, place %d" % (self.st["queue"].index(tid) + 1)
@@ -1763,7 +1827,7 @@ class Client:
             ok = tid in self.st["done"] and await self.acked(tid)
             return {"ok": True, "msg": "result of %s (%s) signed and sent: %s" % (
                 tid, what, "acknowledged by the broker" if ok else "kept in the outbox, sent again by itself")}
-        if tid == self.st["running"]:
+        if tid in self.running():
             raise Refused("runner_busy", "the runner works on %s; its own result comes when it ends" % tid)
         task = self.task_data(tid)
         if not task:
@@ -2277,6 +2341,17 @@ def show_notices(sd, tid=None, last=None):
         print(json.dumps(notice_line(e), sort_keys=True))
 
 
+def capacity_arg(v):
+    """(1.15.0) --capacity: a whole number from 1 to CAPACITY_MAX."""
+    try:
+        n = int(v)
+    except ValueError:
+        n = 0
+    if not 1 <= n <= CAPACITY_MAX:
+        raise argparse.ArgumentTypeError("QNX_CAPACITY must be a whole number from 1 to %d" % CAPACITY_MAX)
+    return n
+
+
 def health(sd, t=None):
     """(coder 1.6, plan 13.4) One JSON line: is the client connected and registered, how long since the master's last
     `alive`, and whether the master (no alive for 65 minutes) or the broker (not connected or not registered for 5
@@ -2361,6 +2436,9 @@ def main():
     ap.add_argument("--pr-cmd", default=os.environ.get("QNX_PR_CMD", ""),
                     help="(coder 1.5) the script that opens the pull request on the git host (examples/pr-github.sh): "
                          "CMD TASK_ID BASE_URL BASE_REF REPO HEAD; empty: the lab (a local master repo)")
+    ap.add_argument("--capacity", type=capacity_arg, default=os.environ.get("QNX_CAPACITY", "1") or "1",
+                    help="(1.15.0) how many tasks this client runs at the same time (1 to %d, default 1); set it no "
+                         "higher than the masters allow this client" % CAPACITY_MAX)
     ap.add_argument("--ready-only", type=int, choices=[0, 1], default=int(os.environ.get("QNX_READY_ONLY", "1") or 1),
                     help="(coder 1.5) 1: answer an offer only when free, so a task is never queued on a busy client (default); "
                          "0: answer busy as before (the broker may then queue a task here)")
@@ -2375,9 +2453,9 @@ def main():
             print(release_hash())
         elif a.cmd == "queue":
             st = read_json(os.path.join(a.state_dir or die("--state-dir is required"), "state.json")) or {}
-            run = st.get("running") or "-"
-            if run in st.get("waiting", {}):
-                run += " (waits for the fixer's result: ./app.sh result %s --repo OWNER/NAME)" % run
+            run = ", ".join(t + (" (waits for the fixer's result: ./app.sh result %s --repo OWNER/NAME)" % t
+                                 if t in st.get("waiting", {}) else "")
+                            for t in ([st["running"]] if st.get("running") else []) + (st.get("more") or [])) or "-"
             print("in progress: %s\nqueued: %s\ndone: %d\nresults not yet acknowledged: %s" % (
                 run, ",".join(st.get("queue", [])) or "-", len(st.get("done", {})),
                 ",".join(st.get("outbox", {})) or "-"))
