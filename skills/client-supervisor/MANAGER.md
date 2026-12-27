@@ -47,6 +47,14 @@ rest is for the helper.
 > (what your rules card says to hand back), then create an empty file `done`, and end. If a file `stop` appears,
 > end at once.
 
+## 2a. After a down time (1.15.1, the user's rule)
+
+You, the app or the host were down (a usage limit, a quota, a restart, a lost network)? Continue no helper and start none
+again from memory. Wake the supervisor at once, whatever `records wake` says, and tell it since when you were down: it asks
+the master which tasks this client still holds (SKILL.md section 2, step 1a). Until it has answered, a helper of a task held
+before stays stopped. A helper folder with `stop`: end that helper, use nothing of its result. A task that is new is worked
+at once: a free client does not wait.
+
 ## 3. Keep yourself on track
 
 - Re-read this file every hour.

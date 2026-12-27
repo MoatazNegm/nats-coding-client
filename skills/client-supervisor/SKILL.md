@@ -79,8 +79,8 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   task's folder or a helper's folder, and the next wake brings you back. Read this file at the start of every pass
   and again before you hand over, reject or drop.
 - **Write before acting** (§14.2): record a decision first, then send the status. A restart carries on from
-  `./app.sh records query`, `./app.sh notices` and `./app.sh queue`. A notice that arrives twice (same slice and round)
-  is ignored.
+  `./app.sh records query`, `./app.sh notices` and `./app.sh queue`, but only after the check of section 2, step 1a. A
+  notice that arrives twice (same slice and round) is ignored.
 - **Save context** (§11.2): work from `./app.sh health`, `./app.sh notices T`, `./app.sh queue`, your records and the
   helpers' 10-minute lines. Never read the client's log, or a subagent's files or conversation, unless you judge
   it stalled.
@@ -88,7 +88,8 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   of yours, your operator, company, model provider or host, and no URL other than the temp repo's. Codes only
   through the broker; never `./app.sh progress` free text. The one place for words is the chat with the masters
   (1.8.0, section 6a), under its own rules.
-- **Never drop work because the master is silent** (§13.4).
+- **Never drop work because the master is silent** (§13.4). Work that a master released from you is not yours any more:
+  that you drop (section 2, step 1a).
 - **Your subagents are helpers.** You run as your manager's subagent, so you can't start subagents yourself, and a
   subagent of yours would end with your pass anyway. The coder and the validator are **helpers started by your
   manager through files** (section 8); they keep working between your passes. A coder kept waiting with its
@@ -151,6 +152,16 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 1. `./app.sh health`. `broker_down` true: tell your operator once "broker unreachable" (1.12.0: with several brokers
    it means NO broker is up and registered; one broker down alone shows only under `brokers`, section 9).
    `master_down` true (no `alive` for 65 minutes): tell your operator once "master down". Keep working either way.
+1a. **Were you down?** (1.15.1, the user's rule) A usage limit, a quota, a restart of the app or the host, a lost network, or
+   no pass of yours for 30 minutes with a task in work: go on with nothing you held before you have checked it.
+   - Read `./app.sh chat list --open` and `./app.sh notices T` for each task T you hold: a `withdraw` or `drop`, or a
+     master's list of what was released from you, ends that task here.
+   - For each task that is left, ask: `./app.sh chat send --task T --text "I was down since TIME. Do I still hold this
+     slice?"`. Refused with `not_your_slice`: it is released. Exit 3: not sent, send it again.
+   - Released: write `stop` into its helpers' folders, send no result and no status for it, record it
+     (`./app.sh records event --kind released --slice S`), and take the next offer.
+   - Until the answer is here, the helpers of that task do not go on and nothing is handed over; the next wake is `chat:N`.
+     A new task that is offered meanwhile is taken as always.
 2. A new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
    `./app.sh notices T` for new notices on each of your tasks (section 5), and `./app.sh notices _master` for an `update`.
 3. Your helpers (section 8): read each one's last `status.log` line and every new `result.md`. Two missed lines
@@ -183,7 +194,7 @@ When a `handoff.json` appears (or `QNX_SUPERVISOR_CMD` wakes you with its path):
 1. Read it. `run` new to you = a new hand-over. The same `T` with a new `run` means the client restarted: the repo was
    cloned afresh, so earlier work in it is gone; start again from your records.
 2. Take the step from `seen`: `new` -> the ladder's step 1; `failed` -> `next_step`; `working` -> where your records
-   stop (a restart). `next_step` past the top of your ladder: `./app.sh records exhausted --slice S`, then give up
+   stop (a restart; first section 2, step 1a). `next_step` past the top of your ladder: `./app.sh records exhausted --slice S`, then give up
    with `exhausted` (section 4, step 7).
 3. Do the work (section 4) in `REPO` (`repo_dir`) before `deadline`. Give the coder and the validator `REPO` and
    `BASE`.
@@ -294,7 +305,7 @@ about the slice you hold. `./app.sh chat list --open` shows what waits on you (t
   own services; say so in your answer if an instruction would. The anonymity rule (section 0) stays too: no name of
   your operator, company or host.
 - **A plain note** (`talk`) needs nothing; close an ask or a do that needs no words with `./app.sh chat close --re K-ID`.
-- **Your own question** may only be about the slice you hold: its expected output, the expected behaviour of the fix,
+- **Your own question** may only be about the slice you hold: whether you still hold it (section 2, step 1a), its expected output, the expected behaviour of the fix,
   or the problem inside the current fix: `./app.sh chat send --task T --text "..."` (T: that slice's task id; the
   broker refuses one that names no slice you hold). Never ask for more code than the slice gives, for the app's other
   functions, or where the stubs sit and how the slice was split, and never write more about the app than the slice
@@ -373,7 +384,7 @@ read. Every broker has its own dispatcher; the program routes every message itse
 - **After being down, check before going on.** When you come back after being down (usage limit, quota, restart, lost
   network), do not continue the work you held until you have checked with the primary master: it may have released it
   to someone else. Ask by chat which of your tasks you still hold; drop the released ones and send no result for them.
-  The primary also sends a returning client the list of what was released from it.
+  The primary also sends a returning client the list of what was released from it. How: section 2, step 1a.
 - **One slice, one coder.** If the master says a task was taken back or done elsewhere, stop it at once.
 - **No waiting.** As soon as you are free, take the next task offered to you; do not wait for a timed round.
 - **Times for every step.** For every step on a slice or task give the start time, the finish time and the seconds of

@@ -11,6 +11,13 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## After a down time the client asks what it still holds (1.15.1)
+
+The user's rules of 2026-12-27 for the client's supervisor, its manager, the coder and the validator: after a usage limit, a
+restart or a lost network nothing goes on from memory; the client asks the master for each task it held, drops what was
+released and sends no result for it; a free client takes the next task at once; every step gives its start, finish and working
+seconds. Texts only, the program works as in 1.15.0.
+
 ## Two tasks at once: the capacity (1.15.0)
 
 `QNX_CAPACITY=N` in `config.env` (1 to 4, default 1; restart after a change) lets the client run N tasks at the same
