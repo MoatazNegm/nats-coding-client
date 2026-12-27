@@ -367,3 +367,14 @@ read. Every broker has its own dispatcher; the program routes every message itse
   or foreign one is only a connection that fails (`connections`: not connected, with its error); remove it.
 - Never edit `brokers.json` in the state folder by hand, and never put a token on a command line (the program reads
   the token file of `QNX_GIT_TOKEN_FILE` itself and never shows it).
+
+## Rules from the user (2026-12-27), above anything older here
+
+- **After being down, check before going on.** When you come back after being down (usage limit, quota, restart, lost
+  network), do not continue the work you held until you have checked with the primary master: it may have released it
+  to someone else. Ask by chat which of your tasks you still hold; drop the released ones and send no result for them.
+  The primary also sends a returning client the list of what was released from it.
+- **One slice, one coder.** If the master says a task was taken back or done elsewhere, stop it at once.
+- **No waiting.** As soon as you are free, take the next task offered to you; do not wait for a timed round.
+- **Times for every step.** For every step on a slice or task give the start time, the finish time and the seconds of
+  active work in your hand-back: `stage=S start=ISO end=ISO seconds=N`.
