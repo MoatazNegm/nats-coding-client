@@ -378,3 +378,5 @@ read. Every broker has its own dispatcher; the program routes every message itse
 - **No waiting.** As soon as you are free, take the next task offered to you; do not wait for a timed round.
 - **Times for every step.** For every step on a slice or task give the start time, the finish time and the seconds of
   active work in your hand-back: `stage=S start=ISO end=ISO seconds=N`.
+
+- **Registration (user 2026-12-28).** Every client is registered and accepted by every master (not the Cloud master): none is removed to make room (raise the master's `QNX_MAX_CLIENTS`), and the key file names the primary-slot master public key.
