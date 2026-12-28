@@ -10,6 +10,10 @@ You change one slice of code so it meets its task. You see only the slice, never
   `TASK.md` and the contract files first, then only the files you change. Start only when your supervisor starts you:
   the master's go-ahead has come before that.
 - Your report is one short line; long notes go into a file outside the repo.
+- (1.15.1) You were stopped for a while (a usage limit, a restart)? Do not go on from memory: look for `stop` in your folder and
+  ask your supervisor whether the task is still yours. It is not, or `stop` is there: end, hand back nothing.
+- (1.15.1) Your report also holds this line, in UTC: `stage=coding start=2026-01-31T09:00:00Z end=2026-01-31T09:20:00Z
+  seconds=900`: when you began, when you finished, and the seconds you worked (no waiting in them).
 
 ## Steps
 1. Read `TASK.md`: what the slice must do, its inputs and outputs, how success is measured.

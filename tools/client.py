@@ -63,7 +63,7 @@ and on its git host with --unpublish-cmd). The session bridge never sends a body
 body_too_large instead.
 The client only dials out. It pins the certificate authority and the master's public key from the
 key file, acts on a task or a note only with a valid master signature, and never prints the seed."""
-import argparse, asyncio, errno, glob, hashlib, json, os, random, re, secrets, shlex, shutil, signal, subprocess, sys, time, traceback
+import argparse, asyncio, base64, errno, glob, hashlib, json, os, random, re, secrets, shlex, shutil, signal, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qnx_common import _task_dir, _plain  # noqa: E402  (validator run 28) the spool readers that never follow a link
 from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_line, canon, check_chunk, check_files,
@@ -154,15 +154,41 @@ def release_hash():
         h.update(os.path.basename(p).encode() + b"\0" + open(p, "rb").read() + b"\0")
     return h.hexdigest()
 
+TEXT_KEY = "QNXKEY1."
+
+
+def parse_text_key(text):
+    """(1.16.0) The TEXT key file: line 1 is the client key (QNXKEY1.<base64url of seed, master public key and
+    authority>), every further line a broker link. Returns the same record as the JSON key file, plus "brokers"."""
+    lines = [x.strip() for x in text.split("\n") if x.strip() and not x.strip().startswith("#")]
+    try:
+        body = lines[0][len(TEXT_KEY):]
+        inner = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8"))
+        seed, master, ca = inner["seed"], inner["master_public_key"], inner["ca_pem"]
+    except (ValueError, KeyError, TypeError, IndexError):
+        raise Refused("bad_key_file", "the key line cannot be read")
+    links = lines[1:]
+    if not links or len(links) > cb.MAX_BROKERS or not all(x.startswith("tls://") for x in links):
+        raise Refused("bad_key_file", "after the key line: 1 to %d broker links (tls://host:port), one per line" % cb.MAX_BROKERS)
+    key = Key(seed)
+    return {"format": "qnx-client-key/1", "seed": seed, "public_key": key.pub, "cid": key.cid, "broker_url": links[0],
+            "brokers": links, "ca_pem": ca, "master_public_key": master, "client_release_sha256": "", "lab": False}
+
+
 def load_key_file(path, release_check=True):
     """The key file from the user: seed, broker address, authority to pin, master public key. (1.6.1) The key is the
     client's IDENTITY only: client_release_sha256 is still read (older key files carry it) but no longer checked, so
     an app update never needs a new key. The master checks the release instead: the announce carries it
     (announce_version()), and a release the master does not know gets no go-ahead and an `update` notice.
     release_check is kept for the callers and does nothing."""
-    kf = loads(read_secret_file(path))                       # refuses any mode but 600
+    text = read_secret_file(path)                            # refuses any mode but 600
     need = {"format", "seed", "public_key", "cid", "broker_url", "ca_pem", "master_public_key",
             "client_release_sha256", "lab"}
+    if text.startswith(TEXT_KEY):
+        kf = parse_text_key(text)
+        need = need | {"brokers"}
+    else:
+        kf = loads(text)
     if not isinstance(kf, dict) or set(kf) != need or kf["format"] != "qnx-client-key/1":
         raise Refused("bad_key_file", "not a qnx-client-key/1 file")
     key = Key(kf["seed"])
@@ -391,7 +417,11 @@ class Client:
         """(1.12.0) The brokers this client connects to, ALL at the same time: its key file's first, then those of the
         working copy of the shared list (brokers.json, from the private list repo; client_brokers), at most 9. A
         list learned from a dispatcher (1.10/1.11) is not used. One address alone: as before."""
-        return cb.effective(self.kf["broker_url"], cb.working_urls(self.dir))
+        return cb.effective(self.kf["broker_url"], self.listed())
+
+    def listed(self):
+        """The broker links beside the first one: the key file's own (text key file), else the working copy's."""
+        return self.kf.get("brokers") or cb.working_urls(self.dir)
 
     # ---------- (1.12.0) the broker sessions: which connection a message goes through ----------
     def ordered(self):
@@ -430,7 +460,7 @@ class Client:
         its whole life (claim, status, progress, result, files_received, session bridge). A task of a broker that is
         down: that session (nothing is sent now; the message waits and goes when it is back). A task of a broker that
         left the list: None (the message waits). A task that names no broker (taken before 1.12.0) and a message about
-        no task: the first broker that is up."""
+        no task: the first broker that is up. Status and result messages do not use this: they take turns (carrier)."""
         b = self.broker_of(tid) if tid else None
         if b:
             s = self.sessions.get(b)
@@ -439,9 +469,21 @@ class Client:
             return s
         return self.any_up()
 
+    def carrier(self, tid=""):
+        """(1.16.0, user 2026-12-28) Round robin for status and result messages, task or not: the brokers that are up
+        take turns (every broker passes them to the masters, which all listen on all brokers and accept a client's
+        messages in any order). None up, or one broker alone: as route(). Offers, chat, files and sessions stay with
+        the task's broker: only it knows them."""
+        ups = [s for s in self.ordered() if s.up and not s.dup_of]
+        if len(ups) < 2:
+            return self.route(tid)
+        self.turn = getattr(self, "turn", -1) + 1
+        return ups[self.turn % len(ups)]
+
     async def request(self, tid, subject, data, timeout=5, s=None):
         """nc.request through the session of route(tid) (or s); BrokerDown when it is not connected (nothing sent)."""
-        s = s or self.route(tid)
+        kind = subject.rsplit(".", 1)[-1]
+        s = s or (self.carrier(tid) if kind in ("status", "result") else self.route(tid))
         if s is None or not s.up:
             raise BrokerDown("broker %s not connected" % (s.host if s else "-"))
         return await s.nc.request(subject, data, timeout=timeout)
@@ -515,6 +557,8 @@ class Client:
         self.flush_lock = asyncio.Lock()
         self.spool_stuck = set()                              # (validator run 23) spool entries said once
         self.list_cfg = cb.config()
+        if self.kf.get("brokers"):                            # (1.16.0) the key file names the brokers: no repo is read
+            self.list_cfg["repo"] = ""
         # (1.12.0) one connection to EVERY broker of the list, made at the same time. The start fails (as before) only
         # when NO broker can be connected; a broker that cannot is tried again by its own session, with a back-off.
         self.want = self.brokers()
@@ -811,7 +855,7 @@ class Client:
     def say_left_out(self):
         """(1.12.0 fix) The list's entries over the bound (9 brokers in all, the key file's first) are not used: logged
         once for each list that has them (the repo holds at most 8, so only a list edited by hand has them)."""
-        left = cb.split(self.kf["broker_url"], cb.working_urls(self.dir))[1]
+        left = cb.split(self.kf["broker_url"], self.listed())[1]
         if left and left != getattr(self, "left_said", None):
             self.log("broker list: %d entr%s NOT used (at most %d brokers in all, the key file's first): %s" % (
                 len(left), "y" if len(left) == 1 else "ies", cb.MAX_BROKERS, ", ".join(left)))
@@ -1664,7 +1708,7 @@ class Client:
                     self.st["status_out"].pop(key, None)
                     self.log("status", e["code"], "of", e["task_id"], "never confirmed by the master in a week: no more tries")
                     continue
-                s = self.route(e["task_id"])                  # (1.12.0) the task's broker: while it is down the status
+                s = self.carrier(e["task_id"])                # (1.16.0) by turns; with none up the status
                 if s is None or not s.up:                     # waits (it goes when that broker is back)
                     continue
                 wait = STATUS_RETRY if (fresh or not e.get("broker")) else STATUS_RETRY_AWAY
@@ -2145,24 +2189,39 @@ class Client:
     async def _flush_outbox(self):
         for key, result in list(self.st["outbox"].items()):               # every try is a NEW signed envelope
             tid = result["task_id"]                                        # (key: the task id, or TASK~x for a later result)
-            s = self.route(tid)                                            # (1.12.0) through the task's broker only: while
+            s = self.route(tid)                                            # (1.16.0) a result takes a turn (carrier) only
+            if s is not None and s.up:                                     # while the task's broker is up to note it; while
+                s = self.carrier(tid)
             if s is None or not s.up:                                      # it is down the result waits here (kept in
                 if key not in self.outbox_said:                            # the outbox, sent when it is back)
                     self.outbox_said.add(key)
-                    self.log("result of", tid, "waits: its broker", s.host if s else self.broker_of(tid) or "-",
+                    self.log("result of", tid, "waits: broker", s.host if s else self.broker_of(tid) or "-",
                              "is not connected" if s else "is not in the list")
                 continue
             self.outbox_said.discard(key)
             try:                                                           # that lives as long as its task (18.6 step 7)
                 exp = result_expiry((self.st["done"].get(tid) or {}).get("task_expires_at", 0))
-                res = loads((await self.request(tid, S.up(self.cid, "result"), self.sealed("result", result, task_id=tid,
-                                                                                         expires_at=exp), timeout=5, s=s)).data)
+                env = self.sealed("result", result, task_id=tid, expires_at=exp)
+                res = loads((await self.request(tid, S.up(self.cid, "result"), env, timeout=5, s=s)).data)
+                if res.get("ok"):
+                    await self.close_at_owner(tid, env, s)
                 if res.get("ok") and key in self.st["outbox"]:
                     del self.st["outbox"][key]
                     self.keep_sent(key, result)
                     self.save()
             except Exception as e:
                 self.log("result not acknowledged yet", tid, type(e).__name__)
+
+    async def close_at_owner(self, tid, env, sent_by):
+        """(1.16.0) A result that went through another broker: the SAME envelope also goes to the task's broker, so it
+        does not keep the task as open and hand it out again. Best effort; the masters count one envelope once."""
+        owner = self.route(tid)
+        if owner is None or owner is sent_by or not owner.up or owner.url == sent_by.url or not self.broker_of(tid):
+            return
+        try:
+            await self.request(tid, S.up(self.cid, "result"), env, timeout=5, s=owner)
+        except Exception as e:
+            self.log("result of", tid, "not noted at its broker", type(e).__name__)
 
     def keep_sent(self, key, result):
         """(coder 1.6) The last result of a task the broker took, kept with the time: sent again on `alive` when the

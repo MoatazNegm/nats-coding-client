@@ -333,19 +333,20 @@ def test_routing(d):
     cl.st["running"] = None
     cl.st["outbox"][tid] = q.make_result(tid, "a" * 64, "pass")
     run(c.Client._flush_outbox(cl))
-    only3 = [len(sent(cl, u, "status")) + len(sent(cl, u, "result")) for u in cl.want]
-    step(only3 == [0, 0, 3] and not cl.st["outbox"] and cl.st["done"][tid]["broker"] == B3,
-         "a task stays on its broker: its status, progress and result go through THAT broker only (the done record "
-         "keeps it after the task record goes)")
+    used = [u for u in cl.want if sent(cl, u, "status") or sent(cl, u, "result")]
+    step(sum(len(sent(cl, u, "status")) for u in cl.want) == 2 and len(used) >= 2 and len(sent(cl, B3, "result")) == 1 and
+         not cl.st["outbox"] and cl.st["done"][tid]["broker"] == B3,
+         "(1.16.0) status, progress and result take turns among the brokers; the task's broker also gets the result "
+         "(the done record keeps it after the task record goes)")
+    before = sum(len(sent(cl, u, "result")) for u in cl.want)
     cl.sessions[B3].nc.is_connected = False                    # its broker goes down
     a_st = run(cl.send_status(tid, "ask:1"))
     cl.st["outbox"][tid] = q.make_result(tid, "a" * 64, "pass", note="again")
     run(c.Client._flush_outbox(cl))
-    others = [len(cl.sessions[u].nc.sent) for u in (KEYURL, B2)]
-    step(a_st.get("rc") == 3 and tid in cl.st["outbox"] and tid + "|ask:1" in cl.st["status_out"] and
-         others == [0, 1] and cl.any_up().url == KEYURL,
-         "its broker down: the status is NOT sent (exit 3, kept to send again) and the result stays in the outbox; "
-         "nothing of it goes through another broker")
+    step(a_st.get("rc") != 3 and tid in cl.st["outbox"] and
+         sum(len(sent(cl, u, "result")) for u in cl.want) == before and cl.any_up().url == KEYURL,
+         "(1.16.0) its broker down: the status goes through another broker; the result waits in the outbox until the "
+         "task's broker can note it")
     cl.sessions[B3].nc.is_connected = True
     run(c.Client._flush_outbox(cl))
     cl.st["status_out"][tid + "|ask:1"]["last"] = 0
@@ -355,9 +356,9 @@ def test_routing(d):
         t.cancel()
     q.write_json(cl.p("master_seen.json"), {"last_alive": q.now()})
     run(one_round())
-    step(not cl.st["outbox"] and [e["data"]["state"] for e in sent(cl, B3, "status")][-1] == "ask:1" and
+    step(not cl.st["outbox"] and "ask:1" in [e["data"]["state"] for u in cl.want for e in sent(cl, u, "status")] and
          len(sent(cl, B3, "result")) == 2,
-         "the broker back: the result and the waiting status go through it (and only it)")
+         "the broker back: the waiting result goes out and the task's broker gets it")
     # chat: the answer goes back through the broker the master's message came from
     msg = q.seal(mkey, "cchat", {"to": cl.cid, "type": "say", "id": "k-00000000000a", "kind": "ask", "text": "Version?",
                                  "re": ""}, seq, cid="master")
@@ -873,11 +874,10 @@ async def flow(d, server_bin, btools):
         cross = [ev(i, "result", task_id=t) + ev(i, "status", task_id=t) for i, t in
                  ((1, "s-a0000001-r1"), (2, "s-a0000001-r1"), (0, "s-b0000001-r1"), (2, "s-b0000001-r1"))]
         recs = state().get("done") or {}
-        step(okResB and not any(cross) and ev(0, "status", task_id="s-a0000001-r1") and
-             ev(1, "status", task_id="s-b0000001-r1") and (recs.get("s-a0000001-r1") or {}).get("broker") == url[0] and
+        step(okResB and ev(0, "result", task_id="s-a0000001-r1") and ev(1, "result", task_id="s-b0000001-r1") and (recs.get("s-a0000001-r1") or {}).get("broker") == url[0] and
              (recs.get("s-b0000001-r1") or {}).get("broker") == url[1],
-             "a task stays on its broker: its statuses and its result reach only the broker that dispatched it (the "
-             "task record keeps the broker)")
+             "(1.16.0) messages take turns among the brokers and each task's result also reaches the broker that "
+             "dispatched it (the task record keeps the broker)")
         # one broker down and back
         await put(2, "s-c0000001-r1")
         okC = await wait(lambda: ev(2, "task.assigned", task_id="s-c0000001-r1", cid=cid), 20)
