@@ -340,6 +340,15 @@ def change(cfg, url, add, sd=None):
 
 
 # ---------- the command (./app.sh brokers ...) ----------
+def key_links(key_file):
+    """The broker links a text key file names ([] for a JSON key file)."""
+    try:
+        from client import load_key_file
+        return load_key_file(key_file)[0].get("brokers") or [] if key_file else []
+    except (Exception, SystemExit):
+        return []
+
+
 def key_broker(key_file):
     """The key file's broker_url (only that field is used; nothing else of the file is shown)."""
     if not key_file:
@@ -364,6 +373,12 @@ def main(argv=None):
         if not a.state_dir:
             raise Refused("no_state_dir", "--state-dir or QNX_STATE_DIR")
         sd = os.path.abspath(a.state_dir)
+        links = key_links(a.key_file)
+        if links:                                             # (1.16.0) the key file names the brokers: no repo
+            if a.cmd != "list":
+                raise Refused("no_repo", "the key file names the brokers: change its lines and restart the client")
+            print(json.dumps({"ok": True, "in_use": split(links[0], links)[0], "source": "key file"}, sort_keys=True))
+            return 0
         if a.cmd in ("add", "remove"):
             if not a.url:
                 raise Refused("bad_url", "usage: brokers %s tls://HOST:PORT" % a.cmd)

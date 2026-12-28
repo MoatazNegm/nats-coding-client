@@ -391,3 +391,5 @@ read. Every broker has its own dispatcher; the program routes every message itse
   active work in your hand-back: `stage=S start=ISO end=ISO seconds=N`.
 
 - **Registration (user 2026-12-28).** Every client is registered and accepted by every master (not the Cloud master): none is removed to make room (raise the master's `QNX_MAX_CLIENTS`), and the key file names the primary-slot master public key.
+
+- **Text key file (client 1.16.0, user 2026-12-28).** `QNX_KEY_FILE` may be a plain text file (mode 600): line 1 the client key (`QNXKEY1.…`), then one broker link per line. The client connects to all of them and reads no list repo (`QNX_BROKER_LIST_REPO` is not needed). `./app.sh whoami`, `check` and the self-test work with it; never print the key line. Status and result messages take turns among the brokers that are up; offers, chat, files and sessions stay with the task's broker.
