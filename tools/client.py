@@ -83,6 +83,7 @@ import client_brokers as cb  # noqa: E402  (1.12.0) the list of brokers: every o
 CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4): replies as a pull request on the
                                              # master's temp repo, answers an offer only when free (ready only);
                                              # 1.6: the notices of the keep-the-channel-open rules, barred slices
+YIELD_FORGET_S = 900.0                        # (1.17.0) an offer not seen this long starts its wait again
 DEP_DIRS = ("node_modules", "bower_components", ".pnpm-store", ".venv")   # (1.12.1) installed dependencies: never in a result
 DEP_MARK = "# qnx-client: installed dependencies"
 # (coder 1.6) the master's notices of plan sections 5, 12 and 13. Each one carries only {to, type, task_id} and, for
@@ -987,6 +988,10 @@ class Client:
         if slice_of(tid) in [slice_of(t) for t in self.running()] and self.room() > 1:   # (1.15.0) the records are per
             self.log("offer", tid, "not answered: a task of its slice", slice_of(tid), "runs here")   # slice: one round
             return None                                                                               # at a time
+        left = self.yield_left(tid, o)                        # (1.17.0) a master runs on this host: others first
+        if left > 0:
+            self.log("offer", tid, "not answered: this host runs a master, the other clients go first (%d s left)" % left)
+            return None
         w = o.get("window")
         w = min(max(float(w), 0.0), 60.0) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
         busy, full = self.busy(), self.full()
@@ -1006,6 +1011,26 @@ class Client:
         self.log("offer", tid, "answered", "ready" if ready else ("busy" if full else "not ready (another offer in hand)"))
         return self.sealed("offer_answer", {"re": q, "task_id": tid, "ready": ready, "busy": busy,
                                             "queued": len(self.st["queue"])})
+
+    def yield_left(self, tid, o, at=None):
+        """(1.17.0, user 2026-12-31) Seconds this client still leaves the offer of `tid` to the other clients. Set
+        (--yield-s, QNX_YIELD_S) on a client whose host also runs a master. The wait counts from the first offer of this
+        task (this round) seen here; the broker offers a held task again at every announce, so a task that no other
+        client took is answered once the wait is over. 0: answer now (off, work already held or done here, or the wait
+        is over). An offer that says category 1 ("cat": 1) waits --yield-cat1-s only."""
+        wait = float(getattr(self.a, "yield_s", 0) or 0)
+        if wait <= 0 or tid in self.st["tasks"] or tid in self.st["done"]:
+            return 0.0
+        if str(o.get("cat", "")) == "1":
+            wait = min(wait, max(0.0, float(getattr(self.a, "yield_cat1_s", 120))))
+        at = time.time() if at is None else at
+        seen = self.st.setdefault("offer_seen", {})           # task id -> [first offer, last offer]
+        for k in [k for k, v in seen.items() if at - v[1] > YIELD_FORGET_S]:
+            del seen[k]                                       # not offered for long: it was not waiting
+        first = seen.get(tid, [at])[0]
+        seen[tid] = [first, at]
+        self.save()
+        return max(0.0, first + wait - at)
 
     def take_grant(self, g, broker=None):
         """The broker gives this client the task of an offer (by 'ready': it answered ready first; by
@@ -2501,6 +2526,11 @@ def main():
     ap.add_argument("--ready-only", type=int, choices=[0, 1], default=int(os.environ.get("QNX_READY_ONLY", "1") or 1),
                     help="(coder 1.5) 1: answer an offer only when free, so a task is never queued on a busy client (default); "
                          "0: answer busy as before (the broker may then queue a task here)")
+    ap.add_argument("--yield-s", type=float, default=float(os.environ.get("QNX_YIELD_S", "0") or 0),
+                    help="(1.17.0) for a client on a host where a master runs: seconds a new offer is left to the other "
+                         "clients before this one answers it (0: off, the default; 600 on such a host)")
+    ap.add_argument("--yield-cat1-s", type=float, default=float(os.environ.get("QNX_YIELD_CAT1_S", "120") or 120),
+                    help="(1.17.0) the same wait for an offer marked category 1 (default 120)")
     ap.add_argument("--unpublish-cmd", default=os.environ.get("QNX_UNPUBLISH_CMD", ""),
                     help="the script that removes a result repo from this node's git host once the master has it "
                          "(notice repo_received): CMD NAME URL (examples/unpublish-github.sh or your own; QNX_UNPUBLISH_CMD)")

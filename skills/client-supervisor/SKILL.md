@@ -36,6 +36,17 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   mark (cancelled, archived) and the data stays.
   A change that deletes such data is a critical fault: it is never handed over. A task that seems to ask for it: ask the
   master. Tests use made-up copies only. The rule is not about repository files, temporary folders or temporary repos.
+- **A client on a master's host lets the other clients go first** (1.17.0, the user's rule, 2026-12-31): if your
+  client runs on the same host as a running master, and it is not the cloud client, it leaves the priority to the
+  other clients. It claims an offer only when no other online client has a free place for it, or nobody has taken it
+  after 10 minutes (2 minutes for category 1). Work you already hold is finished as usual.
+  - The client program does this: `QNX_YIELD_S=600` in its `config.env` (MANAGER.md section 5). A client does not see
+    the other clients' free places, so the program waits out the time: a free client answers at once and wins it.
+    Its log says `not answered: this host runs a master`.
+  - Never go round the wait: never ask a master for the slice sooner, and never lower or remove the setting to get
+    work. A master's offers carry no category today, so a category 1 offer waits the 10 minutes too.
+  - At your first pass on a host, if a master runs there and the setting is missing, say so to your manager or
+    operator once.
 - **Chase the work, always** (1.6.8, the user's rule): your main aim, as every supervisor's in the network, is that
   the work moves. Never leave a stalled helper (coder or validator) without stopping it and starting a new one one
   step up (section 8), and never leave your task waiting without a reason in your records.

@@ -540,9 +540,47 @@ def test_app(d):
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.16.1" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.17.0" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.16.1 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.17.0 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+
+
+def test_yield(d):
+    """(1.17.0) a client on a master's host leaves a new offer to the other clients for a time."""
+    sub = os.path.join(d, "yield")
+    os.makedirs(sub, mode=0o700)
+    _, mpub = q.new_seed()
+    cl = make_client(sub, mpub)
+
+    def offer(tid, **extra):
+        cl.offer = None
+        return cl.take_offer(dict({"q": "q-" + tid, "task_id": tid, "window": 1}, **extra))
+
+    def age(tid, seconds):
+        cl.st["offer_seen"][tid] = [time.time() - seconds, time.time()]
+
+    step(offer("s-yyyy0001-r1") is not None and "offer_seen" not in cl.st,
+         "(1.17.0) no QNX_YIELD_S: an offer is answered at once, nothing is noted")
+    cl.a.yield_s, cl.a.yield_cat1_s = 600.0, 120.0
+    a1 = offer("s-yyyy0002-r1")
+    age("s-yyyy0002-r1", 590)
+    a2 = offer("s-yyyy0002-r1")
+    age("s-yyyy0002-r1", 601)
+    a3 = offer("s-yyyy0002-r1")
+    step(a1 is None and a2 is None and a3 is not None and q.loads(a3)["data"]["ready"] is True,
+         "(1.17.0) QNX_YIELD_S=600: a new offer is not answered; answered once nobody took it for 10 minutes")
+    offer("s-yyyy0003-r1")
+    age("s-yyyy0003-r1", 121)
+    plain = offer("s-yyyy0003-r1", cat=2)
+    one = offer("s-yyyy0003-r1", cat=1)
+    step(plain is None and one is not None, "(1.17.0) an offer marked category 1 waits 2 minutes only")
+    cl.st["offer_seen"]["s-yyyy0004-r1"] = [time.time() - 5000, time.time() - 4000]
+    a4 = offer("s-yyyy0004-r1")
+    step(a4 is None and time.time() - cl.st["offer_seen"]["s-yyyy0004-r1"][0] < 60,
+         "(1.17.0) a task not offered for a long time starts its wait again")
+    cl.st["done"]["s-yyyy0005-r1"] = {"at": q.now()}
+    step(cl.yield_left("s-yyyy0005-r1", {}) == 0 and cl.yield_left("s-yyyy0006-r1", {}) > 590,
+         "(1.17.0) work already held or done here never waits")
 
 
 def test_wake(d):
@@ -868,6 +906,7 @@ def main():
         test_done(d)
         test_app(d)
         test_wake(d)
+        test_yield(d)
         test_stages(d)
         test_lost(d)
         test_chat(d)
