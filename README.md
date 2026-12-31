@@ -11,6 +11,13 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## A source file with a word such as `password` in its name (1.17.1)
+
+`ChangePasswordModal.tsx`, `resetToken.test.ts`: such a SOURCE file is no secret by its name, so its change is returned (before:
+`secret_in_result`). The same rule as the master's 1.17.60. What is in it is looked at more closely instead: a password or
+token written as a value (`password = '...'`) is refused, beside the content rules for every file. `passwords.txt`,
+`secrets.json`, `.env`, key files and the lines of `result-deny.txt` are refused as before.
+
 ## A client on a master's host lets the other clients go first (1.17.0)
 
 The user's rule. `QNX_YIELD_S` (seconds, default 0 = off; 600 on a host where a master also runs, never the cloud client):

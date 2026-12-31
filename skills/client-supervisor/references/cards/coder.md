@@ -26,6 +26,9 @@ You change one slice of code so it meets its task. You see only the slice, never
 4. Add no code that does not belong to the task, no network call, no hidden behaviour, no secret, no key or token,
    no link. Commit messages and comments hold no name of yours, your operator or anyone else, and no URL. (Your own
    commits do not travel: the client program makes one neutral commit of the change.)
+   (1.17.1) In a source file with password, secret, token or credential in its NAME, no password or token as a written value
+   either, not even a made-up one in a test (`password: 'abc12345'`): the change would be refused. Use a label
+   (`'new-password'`) or a variable.
 5. A vulnerability from a library or standard plugin that you cannot fix in reasonable time: mark it with one
    comment in the code, `KNOWN-VULN: <library> <version> <advisory id>`.
 6. Task unclear? Tell your supervisor the exact question; do not guess.
