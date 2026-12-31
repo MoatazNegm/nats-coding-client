@@ -11,9 +11,10 @@ stdp="$QNX_HOME/selftest-clientdeps-$$"
 stb="$QNX_HOME/selftest-clientbrokers-$$"
 stc="$QNX_HOME/selftest-clientcapacity-$$"
 stn="$QNX_HOME/selftest-clientnames-$$"
+str="$QNX_HOME/selftest-clientrules-$$"
 # However this self-test ends (its last line, Ctrl-C, a TERM from a time limit, a closed terminal): its throwaway directory
 # is removed here. A stopped self-test ends with exit code 130 (INT), 143 (TERM) or 129 (HUP).
-cleanup() { trap '' INT TERM HUP; rm -rf "$QNX_HOME/selftest-skillmd-$$"; rm -rf "$st" "$st16" "$stg" "$stb" "$stdp" "$stc" "$stn"; }
+cleanup() { trap '' INT TERM HUP; rm -rf "$QNX_HOME/selftest-skillmd-$$"; rm -rf "$st" "$st16" "$stg" "$stb" "$stdp" "$stc" "$stn" "$str"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 # Part 0: docs/SKILL.md (the skill this app is built on) still fits the skill format. Needs nothing.
 sk="$QNX_HOME/selftest-skillmd-$$/nats-role-client"; mkdir -p "$sk" && cp docs/SKILL.md "$sk/"   # the check wants the skill's own directory name
@@ -39,4 +40,7 @@ rm -rf "$stc"
 # Part 7 (1.17.1): a source file with `password` in its name is returned, a secrets file and a secret in such a file are not.
 if "$PY" tools/client_selftest_names.py --dir "$stn"; then ok "client file name self-test (no broker needed)"; else bad "client file name self-test (lines above)"; fi
 rm -rf "$stn"
+# Part 8 (1.17.2): a drop is no bar, helpers are poked, the lowest category is taken. No broker.
+if "$PY" tools/client_selftest_rules.py --dir "$str"; then ok "client rules self-test (no broker needed)"; else bad "client rules self-test (lines above)"; fi
+rm -rf "$str"
 finish selftest

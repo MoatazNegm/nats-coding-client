@@ -10,6 +10,8 @@ You change one slice of code so it meets its task. You see only the slice, never
   A task that seems to ask for it: tell your supervisor, write no such code.
 - Every 10 minutes send your supervisor one line:
   `PROGRESS coder step=<code> model=<m> effort=<e> changed=<a few words>`.
+- (1.17.2) A `POKE` line in your `inbox.md`, or a message that asks for a line: append one to `status.log` at once, then go
+  on. No line within 3 minutes and you are stopped. Before a step that runs longer than 3 minutes, start it in the background.
 - Work only in the repo directory your supervisor names (`REPO`; it is `repo_dir` of the task's `handoff.json`). Read
   `TASK.md` and the contract files first, then only the files you change. Start only when your supervisor starts you:
   the master's go-ahead has come before that.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """client_selftest16 (coder client 1.6): proves the 1.6 parts of the client without a broker, in a throwaway directory:
 the new notices (alive, received, go, reject, answered, drop, warn_loop, done_ask) and their records, a result sent again on
-`alive`, barred slices (offer, task), the status command and its codes (done: too), health, the notices listing, and
+`alive`, slices given up (offer, task), the status command and its codes (done: too), health, the notices listing, and
 client_records (usage and totals too). The keys here are throwaway keys made for this test only. Prints PASS/FAIL per step and RESULT;
 exit 0 or 1."""
 import argparse, asyncio, contextlib, io, json, os, shutil, sqlite3, stat, subprocess, sys, time
@@ -177,29 +177,28 @@ def test_notices(d):
          not os.path.exists(os.path.join(sd, "tasks", "s-bbbb2222-r1")),
          "reject, answered and warn_loop are only recorded (with their code)")
 
-    # drop: the slice goes into barred.json, the task leaves the queue (as a withdraw); a running one is cancelled
+    # drop: the task leaves the queue (as a withdraw), a running one is cancelled; (1.17.2) no bar
     cl.st["queue"].append(TID)
     cl.st["tasks"][TID] = {"env": {}}
     run(take(notice(mkey, seq, cid, "drop", TID, code="silent")))
-    b = cr.barred_read(sd)
-    step(TID not in cl.st["queue"] and TID not in cl.st["tasks"] and b.get(SLICE, {}).get("task_id") == TID and
-         b[SLICE].get("code") == "silent" and stat.S_IMODE(os.stat(os.path.join(sd, "barred.json")).st_mode) == 0o600,
-         "drop: the slice ID goes into barred.json (mode 600) and the task leaves the queue like a withdraw")
+    step(TID not in cl.st["queue"] and TID not in cl.st["tasks"] and not os.path.exists(os.path.join(sd, "barred.json")),
+         "drop: the task leaves the queue like a withdraw; (1.17.2) nothing is barred")
     cl.st["running"] = "s-cccc3333-r2"
     run(take(notice(mkey, seq, cid, "drop", "s-cccc3333-r2")))
-    step("s-cccc3333-r2" in cl.cancelled and "s-cccc3333" in cr.barred_read(sd), "drop of the running task cancels it (no result goes)")
+    step("s-cccc3333-r2" in cl.cancelled, "drop of the running task cancels it (no result goes)")
     cl.st["running"] = None
     cl.st["queue"].append("t-old0000001")
     run(take(notice(mkey, seq, cid, "withdraw", "t-old0000001")))
     step("t-old0000001" not in cl.st["queue"] and len(lines(os.path.join(sd, "notices", "t-old0000001.jsonl"))) == 1,
          "the notices of before (withdraw) work as before, and are recorded too")
 
-    # barred offer and task
+    # offer and task of a slice given up
+    records(sd, "bar", "--slice", SLICE)
     off = {"q": "q1", "task_id": "s-7k2q9xw4-r4", "window": 1}
     a1 = cl.take_offer(off)
     a2 = cl.take_offer({"q": "q2", "task_id": "s-dddd4444-r1", "window": 1})
     step(a1 is None and a2 is not None and q.loads(a2)["data"]["ready"] is True,
-         "an offer of a barred slice (another round too) is not answered at all; another slice is answered")
+         "an offer of a slice given up (another round too) is not answered at all; another slice is answered")
     cl.offer = None
     records(sd, "exhausted", "--slice", "s-exha0001")
     a3 = cl.take_offer({"q": "q3", "task_id": "s-exha0001-r9", "window": 1})
@@ -209,8 +208,8 @@ def test_notices(d):
             "files": [], "expires_at": q.now() + 600}
     tenv = q.seal(mkey, "task", task, seq, cid="master", task_id=task["task_id"], expires_at=task["expires_at"])
     ans = q.loads(cl.take_task({"task": tenv}))["data"]
-    step(ans["state"] == "refused" and ans["reason"] == "barred" and "s-7k2q9xw4-r5" not in cl.st["queue"],
-         "a task of a barred slice that reaches the client anyway is refused with the reason barred")
+    step(ans["state"] == "refused" and ans["reason"] == "gave_it_up" and "s-7k2q9xw4-r5" not in cl.st["queue"],
+         "a task of a slice given up that reaches the client anyway is refused with the reason gave_it_up")
 
     # results: kept when the broker takes them; sent again on alive when the master never said received
     cl.nc, cl.flush_lock = FakeNC(), asyncio.Lock()
@@ -416,11 +415,8 @@ def test_records(d):
     step(o5["status"] == "exhausted", "exhausted stays exhausted (a later failure does not undo it)")
     records(sd, "bar", "--slice", "s-gggg7777")
     _, o6 = records(sd, "seen", "--slice", "s-gggg7777")
-    cr.bar_add(sd, "s-hhhh8888", "s-hhhh8888-r1", "silent")
-    _, o7 = records(sd, "seen", "--slice", "s-hhhh8888")
-    step(o6["status"] == "barred" and "s-gggg7777" in cr.barred_read(sd) and o7["status"] == "barred",
-         "bar: barred in the records and in barred.json (the running client refuses its offers); a drop the client "
-         "kept in barred.json shows as barred too")
+    step(o6["status"] == "given_up" and cr.given_up_read(sd, "s-gggg7777") and not cr.given_up_read(sd, "s-hhhh8888"),
+         "bar: given up in the records (the running client answers no offer of that slice), no other slice")
     records(sd, "attempt", "--slice", "s-iiii9999", "--round", "1", "--model", "m1", "--effort", "e1", "--step", "1")
     rc8, o8 = records(sd, "done", "--slice", "s-iiii9999", "--outcome", "pr_sent")
     _, o9 = records(sd, "seen", "--slice", "s-iiii9999")
@@ -440,7 +436,7 @@ def test_records(d):
     n_before = len(oq["rows"])
     w = [records(sd, "query", "--sql", s)[1].get("code") for s in (
         "DELETE FROM failures", "SELECT 1; DELETE FROM failures", "WITH x AS (SELECT 1) DELETE FROM failures",
-        "WITH x AS (SELECT 1) INSERT INTO bars VALUES ('s-x', 1)", "ATTACH DATABASE '/tmp/x' AS y")]
+        "WITH x AS (SELECT 1) INSERT INTO events(at, kind) VALUES (1, 'x')", "ATTACH DATABASE '/tmp/x' AS y")]
     _, oq2 = records(sd, "query", "--sql", "SELECT COUNT(*) FROM failures")
     step(rq == 0 and oq["columns"] == ["slice", "step", "cause"] and oq["rows"][0] == [SLICE, 1, "critical_bug"] and
          w[0] == "not_select" and w[1] == "not_select" and w[2] == "bad_query" and w[3] == "bad_query" and
@@ -540,9 +536,9 @@ def test_app(d):
     step(h.returncode == 0 and json.loads(h.stdout)["client_running"] is False and n.returncode == 0 and n.stdout == "" and
          r.returncode == 0 and json.loads(r.stdout)["status"] == "new" and os.path.exists(os.path.join(sd, "records.sqlite")),
          "./app.sh health, ./app.sh notices and ./app.sh records reach their tools with the configured state directory")
-    step(ver == "1.17.1" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
+    step(ver == "1.17.2" and c.CLIENT_VERSION == "coder-1.6" and q.CODE_RE.fullmatch(c.announce_version()) and
          c.announce_version() == "coder-1.6:" + c.release_hash()[:32],
-         "version 1.17.1 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
+         "version 1.17.2 (VERSION); the client announces coder-1.6 and its release (a short code the broker passes on)")
 
 
 def test_yield(d):

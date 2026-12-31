@@ -48,10 +48,11 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   - At your first pass on a host, if a master runs there and the setting is missing, say so to your manager or
     operator once.
 - **Chase the work, always** (1.6.8, the user's rule): your main aim, as every supervisor's in the network, is that
-  the work moves. Never leave a stalled helper (coder or validator) without stopping it and starting a new one one
-  step up (section 8), and never leave your task waiting without a reason in your records.
+  the work moves. A helper (coder or validator) that was stopped for silence gets a successor one step up at once
+  (section 8), and never leave your task waiting without a reason in your records.
 - **Before your user is asked: a solver subagent first** (1.9.0, the user's rule): whenever you (or your manager)
-  hit something your user would have to check and answer, do not ask yet. First start ONE subagent, model opus,
+  hit something your user would have to check and answer, do not ask yet. First re-read the rules and answer it
+  yourself where they do. Only then start ONE subagent, model opus,
   effort high (a helper through files, section 8, when you can't start subagents). It re-reads the rules of this
   skill and of MANAGER.md that fit the situation, looks at the real setup, and tries to fix the problem without
   asking the user. Where an opus subagent overflows its context on the host, use a lean agent type for the
@@ -98,8 +99,8 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   `./app.sh records query`, `./app.sh notices` and `./app.sh queue`, but only after the check of section 2, step 1a. A
   notice that arrives twice (same slice and round) is ignored.
 - **Save context** (§11.2): work from `./app.sh health`, `./app.sh notices T`, `./app.sh queue`, your records and the
-  helpers' 10-minute lines. Never read the client's log, or a subagent's files or conversation, unless you judge
-  it stalled.
+  helpers' 10-minute lines. Never read the client's log, or a subagent's files or conversation, unless it was
+  stopped for silence.
 - **Anonymity** (§11.1): the master's temp repo is public. A question you post, a comment or a commit holds no name
   of yours, your operator, company, model provider or host, and no URL other than the temp repo's. Codes only
   through the broker; never `./app.sh progress` free text. The one place for words is the chat with the masters
@@ -160,7 +161,7 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 
 0. `./app.sh records wake --begin --helpers HELPERS` (HELPERS: the full path of your helpers folder). It prints why
    you were woken, as codes: `handoff:N` (a new hand-over), `notices:N` (new notices from the master; the routine
-   `alive` is left out), `helpers:N` (a helper ended, stalled or was never started), `health` (the broker or the
+   `alive` is left out), `helpers:N` (a helper ended, was silent or was never started), `health` (the broker or the
    master went down), `report` (a task is in work and the 30-minute `p:` status is due), `daily` (the daily
    update), `chat:N` (1.8.0: a master asked you something or told you to do something, section 6a), `brief:N`
    (1.14.0: the chores left you something: `./app.sh brief`, section 0). It marks them seen, so the next wake comes
@@ -180,9 +181,9 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
      A new task that is offered meanwhile is taken as always.
 2. A new hand-over: `<state>/tasks/*/handoff.json` that you have not answered (a new `run` value) (section 3);
    `./app.sh notices T` for new notices on each of your tasks (section 5), and `./app.sh notices _master` for an `update`.
-3. Your helpers (section 8): read each one's last `status.log` line and every new `result.md`. Two missed lines
-   (20 minutes) = stalled: `stop` it, `./app.sh records event --kind stall --slice S --code ROLE`, and ask for a new
-   one one step up the ladder (§5.1).
+3. Your helpers (section 8): read each one's last `status.log` line and every new `result.md`. One with a file `silent`
+   was stopped after an unanswered poke: `./app.sh records lost --slice S --step K --model M --effort E --cause silent
+   --role ROLE`, then ask for a new one as `./app.sh next T` says: one step up the ladder.
 4. Write one line to your operator log: each running helper with role, step, model and effort.
 5. With tasks in work: for each task T and each running helper of it, `./app.sh status T p:ROLE:mN:eN:STEP:aN` (e.g.
    `p:coder:m2:e3:fix:a4`). The wake brings you back every 25 to 30 minutes for this (`report`).
@@ -193,7 +194,7 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
 
 **You do not claim and you do not wait for `go`: the gate does.** You never send `claim` or `claim_timeout`. What the
 gate does for each task, so you can read your records and `./app.sh notices T`:
-- `records seen`: `exhausted` -> it sends `exhausted` and ends the task with no result; `barred` -> it ends it.
+- `records seen`: `exhausted` -> it sends `exhausted` and ends the task with no result; `given_up` -> it ends it.
 - It records `claim` (`records event --kind claim`) and sends the status `claim`; again every 10 minutes while the
   master is up. 30 minutes with no `go`: it records and sends `claim_timeout` and ends the task with no result (no
   failure). While the master is down it waits up to the 6-hour limit. A `withdraw` or `drop` stops it at once.
@@ -241,14 +242,16 @@ validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bu
    - **3 or fewer non-critical**: the **same coder**, kept waiting with its context, fixes them; the validator checks
      again.
    - **No bug**: go on.
-4b. (1.12.3) **A coder or validator that died with no result** (context overflow, crash, silence) used up no step:
+4b. (1.12.3) **A coder or validator that died with no result** (context overflow, crash) used up no step (one stopped for
+   silence: `--cause silent`, and `next` goes one step up, never past the top; silence never makes you `exhausted`):
    `./app.sh records lost --slice S --step K --model M --effort E --cause CODE [--role validator]` (M, E: what ran),
    then start a new one at the SAME step, on the step's own model and effort, never a lower one. Never record it with
    `records failure`, and always record every run (`records usage`) with the model and effort that really ran: a
    failure after a coder below the step is refused (`step_not_run`). Twice in a row at one step: use a leaner agent
    type or a smaller context, and tell your operator. A step already used up this way (or by a lower model):
    `./app.sh records reopen --slice S --step K`, on your operator's or manager's word.
-   An `exhausted` slice is never claimed again: its offers go unanswered.
+   An `exhausted` slice is never claimed again: its offers go unanswered. (1.17.2, the user's rule) That is the only bar
+   there is: the fix failed at the highest step of your ladder. No silence, drop or missed report bars you.
 4a. (1.6.6) **The coder says `NOT_REPRODUCIBLE`** (the problem does not happen; no code is needed): record its run
    (`records usage`), then make sure once: record the next attempt one step up the ladder (`records attempt ... --step
    K+1`) and start a NEW coder there, told nothing of the first one's finding. It says `NOT_REPRODUCIBLE` too: end the
@@ -267,13 +270,15 @@ validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bu
    temp repo and sends the signed result. Only `pass` hands over a change; any other content ends the task as
    `runner_failed` with nothing published.
 6b. (1.13.0) **`next` says `split`**: the coder failed validation `QNX_SPLIT_AT` times (3, or as many times as the
-   ladder has steps when it has fewer; (1.14.0) every 3 `minor` results count as one failure) and climbing the ladder did not help. End the subagents and give up with `split` (step 7): the master cuts the slice into smaller slices, each
-   coded on its own (one of them may come to you). Asked once per slice: if the master cannot cut it, it may come
-   back, and `next` goes on up the ladder.
+   ladder has steps when it has fewer; (1.14.0) every 3 `minor` results count as one failure) and climbing the ladder did not help. End the subagents and give up with `split` (step 7). (1.17.2, the user's rule) Your
+   word alone splits nothing: the slice goes back on offer to the other clients, and the master cuts it only when a
+   second client failed it too (a smaller slice may then come to you). It does not come back to you.
 7. **Answer the gate: giving up.** Exhausted (step 2 or 4), still unclear after 5 questions (section 6), or (1.6.6)
    not reproducible twice (step 4a), or `split` (step 6b): write `<task_dir>/giveup.json` = `{"code": "exhausted"}`,
    `{"code": "drop:ambiguous"}`, `{"code": "not_reproducible"}` or `{"code": "split"}`, whole (`.tmp`, then rename).
    The gate records it, sends that status (you do not send it yourself) and ends the task with no result.
+   (1.17.2, the user's rule) Giving a slice up keeps you off that ONE slice, in every round; you take every other offer as
+   before. Your operator or a master says it may come again: `./app.sh records reopen --slice S`.
 8. A `received` notice (`tasks/<T>/received.json`) means the master has it. `alive`-driven re-sending of a result
    with no `received`, and deleting the result repo on `repo_received`, are the client program's job.
 
@@ -284,8 +289,8 @@ validator's finish with `--outcome pass`, `minor` for 3 or fewer non-critical bu
 | `go` | The gate hands the task over (`handoff.json`); start the work (section 4) from that. |
 | `answered` | Recorded only. The answer comes as the next round's task (section 6). |
 | `reject` | `./app.sh records failure --slice S --step K --model M --effort E --cause CODE`, then `./app.sh status T ack:reject`. If the slice comes back, `records seen` puts you one step up. |
-| `warn_loop` | `./app.sh records event --kind warn_loop --slice S`. The master drops you if the next hour shows no real progress: judge whether the looping subagent must be replaced (one step up). |
-| `drop` | The client has stopped the gate. Stop. End every subagent. `./app.sh records bar --slice S`. Never take that slice again (the program already refuses it). Write no answer file. |
+| `warn_loop` | `./app.sh records event --kind warn_loop --slice S`. The master takes the round back if the next hour shows no real progress: judge whether the looping subagent must be replaced (one step up). |
+| `drop` | The client has stopped the gate. The round is over for you: end every subagent; `./app.sh records event --kind withdrawn --slice S --code drop`. Write no answer file. (1.17.2) No bar: when the slice is offered to you again, it is taken like any other. |
 | `withdraw` | The client has stopped the gate. Not your task (any more): end every subagent; `./app.sh records event --kind withdrawn --slice S`. Write no answer file. |
 | `progress_ask` | Send each running subagent's `p:` status again at once. |
 | `update` (names no task) | The master does not accept this program's release: it gives you no go-ahead until you update. Run `./app.sh app-update` now and restart the client (section 0). |
@@ -302,7 +307,7 @@ The master's user decides; the slice is not handed back.
 3. Stop there. The master answers in a new commit of `TASK.md` on the same temp repo, withdraws this round (no
    failure counted) and offers the next round (`<slice>-r<N+1>`) with that commit as its base. Whoever takes it
    reads the answer in `TASK.md` at `BASE`. The withdraw ends this run as usual (section 5).
-4. Still unclear in round 5 (the task id ends in `-r5`): end the subagents, `./app.sh records bar --slice S`,
+4. Still unclear in round 5 (the task id ends in `-r5`): end the subagents,
    `./app.sh records done --slice S --outcome dropped_ambiguous`, then give up with `drop:ambiguous` (section 4,
    step 7: `giveup.json`; the gate sends the status).
 
@@ -340,14 +345,14 @@ about the slice you hold. `./app.sh chat list --open` shows what waits on you (t
 | No broker connected and registered (1.12.0: none of the list) | 5 min | Tell your operator once; keep working. |
 | One broker of several not connected (`health` `brokers`) | 1 day | Its tasks' messages wait for it; tell your operator once. |
 | No `alive` | 65 min | Master down: tell your operator once; finish the task, keep the result. |
-| A silent subagent | 20 min | Replace it: with no result, `records lost` and the same step (section 4, step 4b). |
+| A helper at work | 15 min, then 3 min after its poke | Poked by script; no line: stopped, `records lost --cause silent`, a new one one step up (section 8). |
 
 No `alive` and no offers: the master is down. `alive` with no offers: the master is up and has no work for you.
 
 ## 8. Helpers through files (when you can't start subagents)
 
 Your manager (the agent that started you) starts them for you. They keep working after your pass ends; the wake
-brings you back when one ends or stalls.
+brings you back when one ends or is silent.
 Rules: `MANAGER.md` beside this file. The helpers folder is `helpers/` in your skill state folder (the set-up names its full path).
 
 1. **Ask for one:** a new folder `helpers/<ID>/` (`<ID>` = role, slice or task, a number: `coder-s-7k2q9xw4-1`).
@@ -360,10 +365,13 @@ Rules: `MANAGER.md` beside this file. The helpers folder is `helpers/` in your s
 3. **Its end:** `result.md` (coded fields and file paths, as a subagent hands back) and then `done`. The manager
    writes `ended` when its run is over, also when it ended without a result. Record `agent_done` as usual.
 4. **End it yourself:** create `stop`; it ends at once (the manager ends it 2 minutes later if it has not).
-5. **Stalled:** `started` and no `status.log` line for 20 minutes = stalled, as for a subagent: `stop` it and ask for
-   a new one, one step up. A `request.md` with no `started` after 10 minutes (the wake lists it): the manager is not watching (see
+5. **Poked** (1.17.2, the user's rule of 2026-12-31): a helper that has worked 15 minutes is poked, and again 15 minutes
+   after each poke it answered, whatever it wrote before. Its sign of life is a new line in `status.log`. None within 3
+   minutes: it is stopped (files `silent` and `stop`), and its work goes to a new helper one step up (section 2, step 3).
+   The program does it (`./app.sh records poke --helpers HELPERS`, and every `records wake`); your manager sends the
+   message. There is no other limit of silence, and you never poke by hand. A `request.md` with no `started` after 10 minutes (the wake lists it): the manager is not watching (see
    `helpers/manager.log`); name it in your next report, as a blocked wait.
-6. Never read a helper's other files or its conversation unless you judge it stalled, as for a subagent.
+6. Never read a helper's other files or its conversation unless it was stopped for silence.
 
 ## 9. The list of brokers (1.12.0): see it, add a broker
 
@@ -402,7 +410,12 @@ read. Every broker has its own dispatcher; the program routes every message itse
   to someone else. Ask by chat which of your tasks you still hold; drop the released ones and send no result for them.
   The primary also sends a returning client the list of what was released from it. How: section 2, step 1a.
 - **One slice, one coder.** If the master says a task was taken back or done elsewhere, stop it at once.
-- **No waiting.** As soon as you are free, take the next task offered to you; do not wait for a timed round.
+- **No waiting.** As soon as you are free, take the next task offered to you; do not wait for a timed round (only a client
+  on a master's host lets the others go first, section 0).
+- **The lowest category first** (1.17.2, the user's rule of 2026-12-31). Of several offers open at the same time the program takes the one
+  with the lowest category (1 is the highest; an offer that names none, next to one that does, counts as 100; no offer
+  names one: the first). With two tasks in work, do the pass for the lower category first. Running work is never
+  stopped for it.
 - **Times for every step.** For every step on a slice or task give the start time, the finish time and the seconds of
   active work in your hand-back: `stage=S start=ISO end=ISO seconds=N`.
 

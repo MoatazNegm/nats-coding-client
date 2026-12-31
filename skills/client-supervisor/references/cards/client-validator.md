@@ -11,6 +11,8 @@ You check the coder's change against its task, including security, the same way 
   tests pass. Tests use made-up copies only.
 - Every 10 minutes send your supervisor one line:
   `PROGRESS client-validator step=<code> model=<m> effort=<e> changed=<a few words>`.
+- (1.17.2) A `POKE` line in your `inbox.md`, or a message that asks for a line: append one to `status.log` at once, then go
+  on. No line within 3 minutes and you are stopped. Before a step that runs longer than 3 minutes, start it in the background.
 - Run the code only in a sandbox: no network, no secrets.
 - (1.15.1) You were stopped for a while (a usage limit, a restart)? Do not go on from memory: look for `stop` in your folder and
   ask your supervisor whether the task is still yours. It is not, or `stop` is there: end, hand back nothing.
