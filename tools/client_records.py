@@ -5,18 +5,20 @@ One SQLite file, <state dir>/records.sqlite (mode 600, WAL), on this node only: 
 prints ONE line of JSON ({"ok": false, "code": ...} and exit code 2 when it is refused).
 
   seen --slice ID                        what this client knows of a slice before it takes it:
-                                         {"status": new|failed|exhausted|barred|working, "next_step": k,
+                                         {"status": new|failed|exhausted|given_up|working, "next_step": k,
                                           "last_model": M|null, "last_effort": E|null}
   attempt --slice ID --round N --model M --effort E --step K      a coder (or validator) attempt starts
   failure --slice ID --step K --model M --effort E --cause CODE   an attempt failed (append-only)
   lost --slice ID --step K --model M --effort E --cause CODE [--role coder|validator]
-                                         (1.12.3) a helper died with no result: no failure, the same step again
+                                         (1.12.3) a helper died with no result: no failure, the same step again;
+                                         (1.17.2) --cause silent (stopped after an unanswered poke): one step up, never
+                                         past the top
   reopen --slice ID --step K             (1.12.3) give back step K, only if its failure was a dead helper or a coder
                                          that ran below the step; the old rows are kept in `voided`
-  exhausted --slice ID                   the top of the ladder was reached: the client is exhausted on the slice
-  bar --slice ID                         the slice is barred here (dropped, or told to drop it): also written to
-                                         <state dir>/barred.json, which the running client reads before it answers
-                                         an offer or takes a task
+                                         (1.17.2) a slice this client only gave up: taken again, --step not needed
+  exhausted --slice ID                   the highest step of the ladder failed the fix: the client is barred from this slice
+  bar --slice ID                         (1.17.2) this client gives the slice up: its offers are not answered any more, those
+                                         of every other slice are. The gate records a giveup.json by itself
   done --slice ID --outcome CODE         the work on the slice ended (for example pr_sent)
   usage --slice ID --round N --role ROLE --model M --effort E --mn N --en N --tokens N --seconds N
                                          (1.6.0, done stats) one subagent run ENDED (coder, validator, a retry, a
@@ -40,6 +42,8 @@ prints ONE line of JSON ({"ok": false, "code": ...} and exit code 2 when it is r
   event --kind KIND --slice ID [--code C] [--note TEXT]   any other supervisor step (note: at most 200 characters,
                                          one line, local only)
   query --sql "SELECT ..."               read-only (the file is opened mode=ro); one SELECT or WITH statement only
+  poke --helpers DIR                     (1.17.2) one round of client_poke: {"poke": [helpers to message now], "stop": [helpers
+                                         that gave no sign of life: end their runs]}
   wake [--helpers DIR] [--begin]         (1.6.3) is the supervisor needed now? {"wake", "why": [codes], "in_work"};
                                          exit 0 when needed, 1 when not. --begin: the first step of a supervisor's
                                          pass (marks what is there now as seen, in <state dir>/wake.json). Never
@@ -47,17 +51,18 @@ prints ONE line of JSON ({"ok": false, "code": ...} and exit code 2 when it is r
 
 The slice ID is the opaque token of the master (s-7k2q9xw4); a broker task id (s-7k2q9xw4-r3) given by mistake is
 taken as its slice (slice_of). The state directory: --state-dir, else $QNX_STATE_DIR.
-The running client (client.py) imports slice_of and the barred.json helpers from here."""
+The running client (client.py) imports slice_of, exhausted_read and given_up_read from here."""
 import argparse, json, os, re, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qnx_common import CODE_RE, ID_RE, Locked, Refused, check_note, read_json, write_json  # noqa: E402
+from qnx_common import CODE_RE, ID_RE, Refused, check_note, read_json, write_json  # noqa: E402
+
+import client_poke  # noqa: E402  (1.17.2)
 
 DB = "records.sqlite"
-BARRED = "barred.json"
 NOTE_MAX = 200                 # a local note (plan: short; never travels)
 QUERY_ROWS = 500               # a query answers at most this many rows (the supervisor's context is small)
 ROUND_RE = re.compile(r"-r([0-9]+)$")
-SEEN = ("new", "failed", "exhausted", "barred", "working")
+SEEN = ("new", "failed", "exhausted", "given_up", "working")
 # (1.6.0) the done stats of a slice, sent as one status code when the work is handed over (and again on the master's
 # done_ask): done:m<MODEL>:e<EFFORT>:k<KTOKENS>:s<SECONDS>. MODEL and EFFORT are names without ':' (TOKEN_RE); k is
 # the total context in thousands of tokens and s the total working seconds, whole numbers from 1. client.py takes the
@@ -65,7 +70,8 @@ SEEN = ("new", "failed", "exhausted", "barred", "working")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # (1.12.3) failure causes that mean "the helper gave no result": never a failure of a step (records lost)
-DEAD_CAUSES = ("helper_died", "context_overflow", "no_result", "lost")
+SILENT = ("silent", "stalled", "no_answer")      # (1.17.2) stopped after an unanswered poke: the retry is one step up
+DEAD_CAUSES = ("helper_died", "context_overflow", "no_result", "lost") + SILENT
 DONE_RE = re.compile(r"^done:m([A-Za-z0-9_.-]{1,40}):e([A-Za-z0-9_.-]{1,40}):k([1-9][0-9]{0,8}):s([1-9][0-9]{0,8})$")
 DONE_FIELDS = ("model", "effort", "ktokens", "seconds")
 STAGE_RE = re.compile(r"^st:(coder|validator):(start|finish):r([0-9]{1,4}):i([0-9]{1,3}):m([A-Za-z0-9_.-]{1,16})"
@@ -113,7 +119,7 @@ def ran_coder(db, slc, step, until=None):
 
 def lost(db, slc, role, step, model, effort, cause):
     """(1.12.3) A coder or validator that died with no result: no failure, the ladder step stays. The stage row
-    `<role>:lost` makes `next` ask for that role again at the same step."""
+    `<role>:lost` makes `next` ask for that role again at the same step; (1.17.2) one that was silent: one step up."""
     event(db, "lost", slc, cause, "%s step %d ran %s %s" % (role, step, model, effort))
     event(db, "stage", slc, "%s:lost" % role)
     touch(db, slc, "working")
@@ -124,8 +130,11 @@ def reopen(db, state_dir, slc, step):
     """(1.12.3) Give back ladder step `step`, only when its failure was no real try: its cause says the helper gave no
     result, or the coder that ran was below the step. The rows are moved to `voided` (never lost), the slice is no
     longer exhausted, and `next` asks for the coder at that step."""
-    if seen(db, state_dir, slc)["status"] == "barred":
-        raise Refused("barred", "a barred slice is never reopened")
+    if seen(db, state_dir, slc)["status"] == "given_up":     # (1.17.2) no step is given back: only its offers count again
+        event(db, "reopen", slc, "given_up")
+        return {"ok": True, "slice": slc, "status": status_of(db, slc), "why": "given_up"}
+    if step is None:
+        raise Refused("missing_step", "--step is required")
     top = db.execute("SELECT MAX(step) FROM failures WHERE slice=?", (slc,)).fetchone()[0]
     if top is None or step != top:
         raise Refused("not_top_step", "only the highest failed step can be reopened (%s)" % (top or "none"))
@@ -154,21 +163,35 @@ def reopen(db, state_dir, slc, step):
     return {"ok": True, "slice": slc, "status": status_of(db, slc), "next_step": step, "why": why}
 
 
+GAVE_UP = ("SELECT code FROM events WHERE slice=? AND kind='giveup' AND id > "
+           "(SELECT COALESCE(MAX(id), 0) FROM events WHERE slice=? AND kind='reopen') ORDER BY id DESC LIMIT 1")
+
+
 def exhausted_read(state_dir, slc):
     """(1.12.3) True when the records name the slice exhausted here (read only; no records: False). The running client
     never answers an offer of such a slice, so the broker does not assign it to this client again."""
+    return _read(state_dir, "SELECT status FROM slices WHERE slice=?", (slc,)) == "exhausted"
+
+
+def given_up_read(state_dir, slc):
+    """(1.17.2) The code with which this client gave the slice up ("" when it did not): it stays off that one slice, and no
+    other. A master's `drop` or `withdraw` is no give-up: the slice may be taken again."""
+    return _read(state_dir, GAVE_UP, (slc, slc)) or ""
+
+
+def _read(state_dir, sql, args):
     path = os.path.join(state_dir, DB)
     if not os.path.exists(path):
-        return False
+        return None
     try:
         db = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
         try:
-            row = db.execute("SELECT status FROM slices WHERE slice=?", (slc,)).fetchone()
+            row = db.execute(sql, args).fetchone()
         finally:
             db.close()
     except sqlite3.Error:
-        return False
-    return bool(row) and row[0] == "exhausted"
+        return None
+    return row[0] if row else None
 
 
 def stage_code(role, ev, rnd, it, model, effort, outcome=None):
@@ -179,6 +202,13 @@ def stage_code(role, ev, rnd, it, model, effort, outcome=None):
     if len(c) > 64 or not STAGE_RE.match(c):
         raise Refused("bad_stage", "role coder|validator, ev start|finish, model and effort [A-Za-z0-9_.-], outcome [a-z0-9_]")
     return c
+
+
+def silent_step(db, slc, role):
+    """(1.17.2) The highest ladder step at which a helper of this role was stopped for silence (0: none)."""
+    rows = db.execute("SELECT note FROM events WHERE slice=? AND kind='lost' AND code IN (%s)" % ",".join("?" * len(SILENT)),
+                      (slc,) + SILENT).fetchall()
+    return max([int(m.group(1)) for m in (re.match(role + r" step ([0-9]+) ran ", r[0] or "") for r in rows) if m] or [0])
 
 
 def next_step(db, slc):
@@ -195,6 +225,8 @@ def next_step(db, slc):
     fails += minors // max(1, int(os.environ.get("QNX_MINOR_AS_FAIL") or 3))   # (1.14.0) non-critical again and again
     top = db.execute("SELECT MAX(step) FROM failures WHERE slice=?", (slc,)).fetchone()[0] or 0
     step = max(fails, top) + 1                       # (1.12.3) a failure recorded without a stage row counts too
+    if step <= len(L):                               # (1.17.2) a silent coder: one step up, never past the top
+        step = max(step, min(silent_step(db, slc, "coder") + 1, len(L)))
     it = 1 + db.execute("SELECT COUNT(*) FROM events WHERE slice=? AND kind='stage' AND code='coder:start'", (slc,)).fetchone()[0]
     last = rows[-1] if rows else None
     if last and last[0] == "validator:finish" and (last[1] or "") == "pass":
@@ -214,6 +246,7 @@ def next_step(db, slc):
         m, e = L[min(step, len(L)) - 1]
         return {"ok": True, "slice": slc, "do": "validator", "step": step, "model": m, "effort": e, "iter": it - 1}
     if last and last[0] == "validator:lost":         # (1.12.3) the validator died: a new one, the same step
+        step = max(step, min(silent_step(db, slc, "validator") + 1, len(L)))     # (1.17.2) it was silent: one step up
         m, e = L[min(step, len(L)) - 1]
         return {"ok": True, "slice": slc, "do": "validator", "step": step, "model": m, "effort": e, "iter": it - 1}
     if last and last[0].endswith(":start"):
@@ -234,7 +267,6 @@ CREATE TABLE IF NOT EXISTS attempts (id INTEGER PRIMARY KEY, at INTEGER NOT NULL
     round INTEGER NOT NULL, step INTEGER NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS failures (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, slice TEXT NOT NULL,
     step INTEGER NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, cause TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS bars (slice TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS voided (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, slice TEXT NOT NULL,
     source TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -252,38 +284,10 @@ CREATE INDEX IF NOT EXISTS events_slice ON events(slice);
 # ---------- shared with client.py ----------
 def slice_of(task_id):
     """The slice ID of a broker task id: the part before the last -r<digits> (s-7k2q9xw4-r3 -> s-7k2q9xw4). A task id
-    with no round (an older task, t-...) is its own slice, so a drop still bars exactly that task."""
+    with no round (an older task, t-...) is its own slice."""
     t = str(task_id or "")
     m = ROUND_RE.search(t)
     return t[:m.start()] if m and m.start() > 0 else t
-
-
-def barred_read(state_dir):
-    """{slice: {at, task_id?, code?}} of <state dir>/barred.json (empty when there is none or it is damaged)."""
-    b = read_json(os.path.join(state_dir, BARRED))
-    return b if isinstance(b, dict) else {}
-
-
-def is_barred(state_dir, task_or_slice):
-    return slice_of(task_or_slice) in barred_read(state_dir)
-
-
-def bar_add(state_dir, slc, task_id="", code="", t=None):
-    """Add a slice to barred.json (mode 600) under a lock: the running client and this tool may both write it.
-    True when it was not barred before. The first entry of a slice stays (when and why it was barred first)."""
-    path = os.path.join(state_dir, BARRED)
-    with Locked(path):
-        b = barred_read(state_dir)
-        if slc in b:
-            return False
-        e = {"at": int(t or time.time())}
-        if task_id:
-            e["task_id"] = task_id
-        if code:
-            e["code"] = code
-        b[slc] = e
-        write_json(path, b)
-    return True
 
 
 # ---------- (1.6.0) the done stats ----------
@@ -402,14 +406,14 @@ def event(db, kind, slc, c=None, note=None):
 
 
 def seen(db, state_dir, slc):
-    """barred > exhausted > working > failed > new. next_step: one above the highest failed step (1 with none).
+    """exhausted > given_up > working > failed > new. next_step: one above the highest failed step (1 with none).
     last_model / last_effort: of the newest attempt (or failure, when no attempt was recorded)."""
     row = db.execute("SELECT status FROM slices WHERE slice=?", (slc,)).fetchone()
     nfail, top = db.execute("SELECT COUNT(*), MAX(step) FROM failures WHERE slice=?", (slc,)).fetchone()
-    barred = bool(db.execute("SELECT 1 FROM bars WHERE slice=?", (slc,)).fetchone()) or slc in barred_read(state_dir)
+    gave = db.execute(GAVE_UP, (slc, slc)).fetchone()
     st = row[0] if row else "new"
-    if barred:
-        status = "barred"
+    if st != "exhausted" and gave:
+        status = "given_up"
     elif st in ("exhausted", "working"):
         status = st
     elif nfail:
@@ -420,7 +424,7 @@ def seen(db, state_dir, slc):
     lf = db.execute("SELECT at, model, effort FROM failures WHERE slice=? ORDER BY id DESC LIMIT 1", (slc,)).fetchone()
     pick = last or lf
     return {"ok": True, "slice": slc, "status": status, "next_step": (top or 0) + 1,
-            "failures": nfail, "last_model": pick[1] if pick else None, "last_effort": pick[2] if pick else None}
+            "gave_up": gave[0] if gave else None, "failures": nfail, "last_model": pick[1] if pick else None, "last_effort": pick[2] if pick else None}
 
 
 def query(state_dir, sql):
@@ -521,12 +525,12 @@ WAKE_FILE = "wake.json"      # what the last pass saw (this node only)
 WAKE_REPORT = 1500           # while a task is in work: a pass every 25 to 30 minutes (the p: status every 30 minutes)
 WAKE_DAILY = 86400           # the daily skill and app update
 WAKE_UNSTARTED = 600         # a helper asked for and not started after 10 minutes: the manager is not watching
-WAKE_STALL = 1200            # a helper with no status.log line for 20 minutes is stalled
 HELPER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 
 
 def helper_marks(hdir, t):
-    """One mark per helper folder that needs the supervisor: finished (done or ended), stalled, or never started."""
+    """One mark per helper folder that needs the supervisor: silent (stopped after an unanswered poke), finished (done or
+    ended), or never started."""
     out = []
     if not hdir or not os.path.isdir(hdir):
         return out
@@ -535,15 +539,13 @@ def helper_marks(hdir, t):
         if not os.path.isdir(f) or not HELPER_RE.match(name):
             continue
         has = lambda n: os.path.exists(os.path.join(f, n))
-        if has("done") or has("ended"):
+        if has("silent"):                                    # (1.17.2) client_poke
+            out.append(name + ":silent")
+        elif has("done") or has("ended"):
             out.append(name + ":end")
         elif not has("started"):
             if has("request.md") and t - os.path.getmtime(os.path.join(f, "request.md")) > WAKE_UNSTARTED:
                 out.append(name + ":unstarted")
-        else:
-            last = max(os.path.getmtime(os.path.join(f, n)) for n in ("started", "status.log") if has(n))
-            if t - last > WAKE_STALL:
-                out.append(name + ":stall")
     return out
 
 
@@ -598,7 +600,7 @@ def tasks_now(sd, t):
 
 def wake(sd, hdir=None, begin=False, t=None):
     """Is the client supervisor needed now? Codes only, never notice text: `handoff:N` (a new hand-over), `notices:N`
-    (new notices from the master, the routine alive left out), `chat:N` (1.8.0: a master's ask or do waits), `helpers:N` (a helper ended, stalled or was never
+    (new notices from the master, the routine alive left out), `chat:N` (1.8.0: a master's ask or do waits), `helpers:N` (a helper ended, was silent or was never
     started), `health` (the broker or the master went down), `report` (a task in work and no pass for 25 minutes:
     the 30-minute p: status), `daily`. --begin (the first step of a pass) marks what is there now as seen."""
     t = t or int(time.time())
@@ -619,6 +621,7 @@ def wake(sd, hdir=None, begin=False, t=None):
         co = []
     if co and co != (w.get("chat") or []):
         why.append("chat:%d" % len(co))
+    pokes = client_poke.tick(sd, hdir)
     hm = helper_marks(hdir, time.time())
     nhm = [x for x in hm if x not in set(w.get("helpers") or [])]
     if nhm:
@@ -646,6 +649,7 @@ def wake(sd, hdir=None, begin=False, t=None):
             w["daily"] = t
         write_json(os.path.join(sd, WAKE_FILE), w, mode=0o600)
     out = {"wake": bool(why), "why": why, "in_work": len(work)}
+    out.update({k: v for k, v in pokes.items() if v})            # (1.17.2) for the manager: whom to message, whom to end
     if len(work) > 1:                                            # (1.15.0) QNX_CAPACITY above 1: each of them is due its
         out["tasks"] = work                                      # own look, status and answer in this pass
     return out
@@ -657,6 +661,8 @@ def run(a):
         return query(sd, a.sql)
     if a.cmd == "wake":
         return wake(sd, a.helpers, a.begin)
+    if a.cmd == "poke":                                      # (1.17.2)
+        return dict(ok=True, **client_poke.tick(sd, a.helpers))
     if a.cmd == "brief":                                     # (1.14.0)
         return {"ok": True, "items": brief_rows(sd, a.all)}
     if a.cmd == "brief-done":
@@ -722,17 +728,15 @@ def run(a):
             out = lost(db, slc, a.role or "coder", number(a.step, "step"), token(a.model, "model"),
                        token(a.effort, "effort"), code(a.cause, "cause"))
         elif a.cmd == "reopen":
-            out = reopen(db, sd, slc, number(a.step, "step"))
+            out = reopen(db, sd, slc, None if a.step is None else number(a.step, "step"))
         elif a.cmd == "exhausted":
             touch(db, slc, "exhausted")
             event(db, "exhausted", slc)
             out = {"ok": True, "slice": slc, "status": "exhausted"}
         elif a.cmd == "bar":
-            db.execute("INSERT OR IGNORE INTO bars(slice, at) VALUES (?, ?)", (slc, int(time.time())))
             touch(db, slc)
-            event(db, "bar", slc)
-            bar_add(sd, slc, code="records")                 # the running client refuses its offers from now on
-            out = {"ok": True, "slice": slc, "status": "barred"}
+            event(db, "giveup", slc, "given_up")             # the running client answers none of its offers from now on
+            out = {"ok": True, "slice": slc, "status": seen(db, sd, slc)["status"]}
         elif a.cmd == "done":
             touch(db, slc, "done", outcome=code(a.outcome, "outcome"))
             event(db, "done", slc, a.outcome)
@@ -761,7 +765,7 @@ def run(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["seen", "attempt", "failure", "exhausted", "bar", "done", "event", "query", "usage",
-                                    "totals", "wake", "stage", "next", "lost", "reopen", "brief", "brief-done"])
+                                    "totals", "wake", "stage", "next", "lost", "reopen", "brief", "brief-done", "poke"])
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--slice")
     ap.add_argument("--round", type=int)
@@ -782,17 +786,17 @@ def main(argv=None):
     ap.add_argument("--tokens", type=int)
     ap.add_argument("--seconds", type=int)
     ap.add_argument("--out")
-    ap.add_argument("--helpers", help="wake: the helpers folder")
+    ap.add_argument("--helpers", help="wake, poke: the helpers folder")
     ap.add_argument("--id", type=int, help="brief-done: the item")
     ap.add_argument("--all", action="store_true", help="brief: also done items; brief-done: every open item")
     ap.add_argument("--begin", action="store_true", help="wake: the first step of a pass (marks what is there as seen)")
     a = ap.parse_args(argv)
     try:
-        if a.cmd not in ("query", "wake", "brief", "brief-done") and not a.slice:
+        if a.cmd not in ("query", "wake", "brief", "brief-done", "poke") and not a.slice:
             raise Refused("bad_slice", "--slice ID is required")
         need = {"attempt": ("round", "model", "effort", "step"), "failure": ("step", "model", "effort", "cause"),
                 "done": ("outcome",), "event": ("kind",), "query": ("sql",),
-                "lost": ("step", "model", "effort", "cause"), "reopen": ("step",),
+                "lost": ("step", "model", "effort", "cause"), "poke": ("helpers",),
                 "stage": ("round", "role", "ev", "model", "effort", "iter"),
                 "usage": ("round", "role", "model", "effort", "mn", "en", "tokens", "seconds")}.get(a.cmd, ())
         for n in need:

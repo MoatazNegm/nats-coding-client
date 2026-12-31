@@ -4,7 +4,7 @@ a task before the master's go-ahead (plan sections 7, 13.1, 14.1), and hands the
 AI agent of this node) only then. Called by the client as CMD <task_dir>, for one task:
 
 1. Checks the slice against the supervisor's records (client_records seen): exhausted -> sends the status
-   `exhausted` and ends the task with no result; barred -> ends it with no result.
+   `exhausted` and ends the task with no result; given_up -> ends it with no result (its code is sent again).
 2. Claims: records the event `claim`, then sends the status `claim` through the running client (the same request
    files as `./app.sh status TASK claim`). Starts nothing.
 3. Waits for tasks/<id>/go.json (the client writes it when the master's `go` notice comes). While the master is up
@@ -133,8 +133,9 @@ class Gate:
         self.log("gate up for", self.tid, "limit %gs" % self.limit)
         seen = self.rec("seen")
         self.seen = {k: seen.get(k) for k in ("status", "next_step", "last_model", "last_effort")}
-        if seen.get("status") == "barred":
-            return self.refuse("barred", send=False)
+        if seen.get("status") == "given_up":              # (1.17.2) before a restart: the master may not know it yet
+            gave = seen.get("gave_up")
+            return self.refuse(gave, send=True) if gave in GIVEUP else self.refuse("given_up", send=False)
         if seen.get("status") == "exhausted":
             self.rec("event", kind="refused", code="exhausted")
             return self.refuse("exhausted")

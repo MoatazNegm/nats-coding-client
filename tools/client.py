@@ -45,7 +45,7 @@ broker it came from: its claim, statuses, progress, result, files_received and s
 message for a broker that is down waits and goes when it is back); a chat answer goes back the way the master's
 message came. Announce and leave go to every broker.
 (coder 1.6, the go-ahead gate) A runner may END a task with NO result: it writes tasks/<id>/refused.json {"code": C}
-(C one of claim_timeout, exhausted, drop:ambiguous, barred: REFUSALS) and exits 0. Nothing is published and nothing is
+(C one of claim_timeout, exhausted, drop:ambiguous, given_up, not_reproducible, split: REFUSALS) and exits 0. Nothing is published and nothing is
 sent: the task is done here with the outcome "refused", as a withdrawn one (no failure counts at the master; the
 runner has sent the status that says why). tools/supervisor_runner.py is that runner: it claims, waits for the master's
 `go`, hands the task to the client supervisor and returns its answer. The runner gets QNX_TASK_TIMEOUT (seconds, the
@@ -77,13 +77,14 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
 from client_names import scan_result  # noqa: E402  (1.17.1) the scan before a result repo is published
 import client_dr  # noqa: E402  (1.4.0) a delegated standby master
 import client_chat  # noqa: E402  (1.8.0) free chat with the masters through the broker
-from client_records import slice_of, bar_add, barred_read, exhausted_read  # noqa: E402  (coder 1.6) slices this client is barred from
+from client_records import slice_of, exhausted_read, given_up_read  # noqa: E402  slices this client failed or gave up
 from qnx_common import RESULT_TTL  # noqa: E402
 import client_brokers as cb  # noqa: E402  (1.12.0) the list of brokers: every one at the same time
 
 CLIENT_VERSION = "coder-1.6"                 # coder client 1.6 (from qnxc-1.4): replies as a pull request on the
                                              # master's temp repo, answers an offer only when free (ready only);
-                                             # 1.6: the notices of the keep-the-channel-open rules, barred slices
+                                             # 1.6: the notices of the keep-the-channel-open rules
+GATHER_S = 0.4                                # (1.17.2) offers with a category wait this long for the others, lowest first
 YIELD_FORGET_S = 900.0                        # (1.17.0) an offer not seen this long starts its wait again
 DEP_DIRS = ("node_modules", "bower_components", ".pnpm-store", ".venv")   # (1.12.1) installed dependencies: never in a result
 DEP_MARK = "# qnx-client: installed dependencies"
@@ -127,7 +128,7 @@ ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 RUNNER_PASS = ("QNX_SUPERVISOR_CMD",)     # (coder 1.6) the operator's own settings for the shipped gate runner
 # (coder 1.6) the codes with which a runner ends a task with NO result (tasks/<id>/refused.json): each is a refusal
 # that counts as no failure, never a verdict on work (plan 13.1: claim_timeout; section 7: exhausted, drop:ambiguous)
-REFUSALS = ("claim_timeout", "exhausted", "drop:ambiguous", "barred", "not_reproducible", "split")   # (1.6.6) not_reproducible
+REFUSALS = ("claim_timeout", "exhausted", "drop:ambiguous", "given_up", "not_reproducible", "split")   # (1.6.6) not_reproducible
 SECRET_NAME_RE = re.compile(r"(?i)token|secret|passw|credential|private|api_?key|_key$|^key|auth|seed|cookie")
 
 def runner_env_names(text):
@@ -361,6 +362,7 @@ class Client:
         self.offer = None                                     # the offer this client said 'ready' to, until grant or withdraw
         # (1.12.0) one session per broker of the list (key file's first); want = the list in use, in its order
         self.sessions, self.want = {}, []
+        self.open_offers = []                                 # (1.17.2) offers with a category, a moment before the answer
         self.passed = set()                                   # brokers whose offer was left unanswered for another's
         self.list_error = ""
         self.outbox_said = set()                              # results whose wait for their broker was logged
@@ -929,7 +931,10 @@ class Client:
         what = msg.subject.rsplit(".", 1)[1]
         try:
             if what == "offer":
-                out = self.take_offer(loads(msg.data), broker)
+                o = loads(msg.data)
+                if self.gather_offer(o, msg, broker):         # (1.17.2) answered with the others that are open now
+                    return
+                out = self.take_offer(o, broker)
             elif what == "grant":
                 out = canon(self.take_grant(loads(msg.data), broker))
             elif what == "withdraw":
@@ -967,6 +972,39 @@ class Client:
         if msg.reply and out is not None:                     # (coder 1.5) None: an offer this busy client leaves unanswered
             await msg.respond(out)
 
+    def gather_offer(self, o, msg, broker):
+        """(1.17.2, the user's rule) Several offers open: the lowest category is taken. An offer that carries one ("cat": 1 to
+        999) other than 1 waits a moment (GATHER_S, at most a quarter of its window), then all that came are answered,
+        lowest category first; one without a category that comes meanwhile counts as 100. An offer of category 1, and any
+        offer with no category when none waits, is answered at once (False): then the first one is taken, as before."""
+        cat = offer_cat(o)
+        if cat == 1 or (cat is None and not self.open_offers):
+            return False
+        self.open_offers.append((100 if cat is None else cat, len(self.open_offers), o, msg, broker))
+        if len(self.open_offers) == 1:
+            w = o.get("window")
+            w = float(w) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
+            asyncio.ensure_future(self.answer_gathered(min(GATHER_S, max(w, 0.0) / 4)))
+        return True
+
+    async def answer_gathered(self, wait):
+        await asyncio.sleep(wait)
+        todo, self.open_offers = sorted(self.open_offers, key=lambda x: x[:2]), []
+        for _cat, _n, o, msg, broker in todo:
+            try:
+                out = self.take_offer(o, broker)
+            except Refused as r:
+                self.log("refused offer", r.code)
+                out = canon({"ok": False, "code": r.code})
+            except Exception:
+                self.log("error", traceback.format_exc()[-400:])
+                out = canon({"ok": False, "code": "internal"})
+            if msg.reply and out is not None:
+                try:
+                    await msg.respond(out)
+                except Exception as e:                        # its broker went away: the others are still answered
+                    self.log("offer", str(o.get("task_id", ""))[:64], "answer not sent:", type(e).__name__)
+
     def take_offer(self, o, broker=None):
         """The broker offers a task to every capable client at once. 'ready' = fewer tasks held (running or in the
         own queue) than the capacity (1.15.0; default 1: nothing runs, nothing waits) and no other offer is in hand; the first ready client gets the task. A ready answer holds
@@ -977,8 +1015,9 @@ class Client:
             raise Refused("bad_offer")
         q, tid = str(o.get("q", ""))[:64], str(o.get("task_id", ""))[:64]
         where = " (broker %s)" % broker[len("tls://"):] if broker and self.multi() else ""
-        if slice_of(tid) in barred_read(self.dir):            # (coder 1.6) a barred slice: never answered at all
-            self.log("offer", tid, "not answered: its slice", slice_of(tid), "is barred here")
+        gave = given_up_read(self.dir, slice_of(tid))         # (1.17.2) this client gave this one slice up
+        if gave:
+            self.log("offer", tid, "not answered: this client gave its slice", slice_of(tid), "up (%s)" % gave)
             return None
         if exhausted_read(self.dir, slice_of(tid)):           # (1.12.3) exhausted here: never answered, so never
             self.log("offer", tid, "not answered: the records name its slice", slice_of(tid), "exhausted")
@@ -1122,8 +1161,8 @@ class Client:
             tid = d["task_id"]
             if env["task_id"] != tid:
                 raise Refused("bad_task")
-            if slice_of(tid) in barred_read(self.dir):          # (coder 1.6) dropped here, or told to drop it
-                raise Refused("barred", slice_of(tid))
+            if tid not in self.st["done"] and tid not in self.holding() and given_up_read(self.dir, slice_of(tid)):
+                raise Refused("gave_it_up", slice_of(tid))      # (1.17.2)
             if tid in self.st["done"] or tid in self.holding():
                 self.move_task(tid, broker)
             if tid in self.st["done"]:
@@ -1282,11 +1321,9 @@ class Client:
                      "(./app.sh notices _master)")
         elif typ in ("received", "go"):                                     # (coder 1.6) the result reached the
             self.mark_task(tid, typ)                                        # master / the go-ahead to code
-        elif typ == "drop":                                                 # (coder 1.6) never this slice again
-            slc = slice_of(tid)
-            if bar_add(self.dir, slc, tid, d.get("code", "")):
-                self.log("slice", slc, "barred: the master told this client to drop", tid, d.get("code", ""))
-            self.cancel_task(tid)
+        elif typ == "drop":                                                 # (1.17.2) this round ends here, as with a
+            self.log("notice drop: the master took back", tid, d.get("code", ""))   # withdraw; no bar: the slice may be
+            self.cancel_task(tid)                                           # offered to this client again
             self.status_forget(tid)
         elif typ == "done_ask":                                             # (1.6.0) the master has no done stats:
             self.log("notice done_ask", d["code"], "for", tid, "(the supervisor sends the done: status again; recorded: "
@@ -2424,6 +2461,12 @@ def show_notices(sd, tid=None, last=None):
         out = out[-last:]
     for e in out:
         print(json.dumps(notice_line(e), sort_keys=True))
+
+
+def offer_cat(o):
+    """(1.17.2) The category of an offer (1 is the highest), None when it carries none."""
+    m = re.fullmatch(r"[1-9][0-9]{0,2}", str(o.get("cat", ""))) if isinstance(o, dict) else None
+    return int(m.group()) if m else None
 
 
 def capacity_arg(v):

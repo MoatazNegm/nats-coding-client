@@ -13,11 +13,12 @@ needed, so it costs nothing while nothing happens.
 
 - **The check:** from the client app's directory, `./app.sh records wake --helpers HELPERS` (HELPERS: the full path
   of the helpers folder). Exit 0: the supervisor is needed. Exit 1: nothing to do. It prints one JSON line of codes
-  only (why it is needed); you need nothing from it but the exit code.
+  only (why it is needed); you need nothing from it but the exit code and, when they are there, the lists `poke` and
+  `stop` (section 2).
 - **When to run the check:**
   - at once, each time something changes in the client's `notices/` or `tasks/` folders (in its state folder) or in
     the helpers folder (a file watch). Watch only THAT they changed: never read the notices or the task files;
-  - every 10 minutes by a timer, whatever happened: it catches what never writes a file (a helper that stalled, the
+  - every 10 minutes by a timer, whatever happened: it catches what never writes a file (a helper that is silent, the
     broker or the master gone down, the 30-minute progress status);
   - once more right after each supervisor run ends.
 - **One at a time:** when the check says needed and no supervisor run is going, start one (the same brief and skill
@@ -27,7 +28,13 @@ needed, so it costs nothing while nothing happens.
 
 ## 2. Every minute: look at the helpers folder
 
-For each folder `helpers/<ID>/`:
+**Poke** (1.17.2, the user's rule of 2026-12-31): run `./app.sh records poke --helpers HELPERS`. It prints one JSON line:
+- `poke`: helpers that have worked 15 minutes. Send each one's agent now: "append one line to status.log now, then go
+  on"; then write `poked` (one line: the UTC time) into its folder. It has 3 minutes. Its agent is gone: write `ended`.
+- `stop`: helpers that gave no sign of life. End each one's run now and write `ended`. The supervisor asks for a new one, one
+  step up; you start none by yourself.
+
+Then for each folder `helpers/<ID>/`:
 
 | You see | Do |
 |---|---|

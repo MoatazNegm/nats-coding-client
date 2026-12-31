@@ -11,6 +11,24 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## Pokes, no bar for a drop, the lowest category first (1.17.2)
+
+The user's rules of 2026-12-31, as the master has them since 1.17.59 and 1.17.60.
+- **A client is barred from a slice only when the fix failed at the highest step of its ladder** (`records exhausted`). A
+  master's `drop` ends the round like a `withdraw` and bars nothing; `barred.json` is no longer read or written, so bars
+  of older versions are gone. A slice this client **gave up** (`giveup.json`, `records bar`) is not taken again, in any round;
+  every other slice is. `records reopen --slice S` undoes it. `records seen` says `given_up` where it said `barred`; a task of
+  such a slice is refused with `gave_it_up`.
+- **Helpers are poked** after 15 minutes of work, and again 15 minutes after each poke they answered. No new line in
+  `status.log` within 3 minutes: stopped; `records lost --cause silent` makes `next` ask for the new one one step up, never past
+  the top. `records poke --helpers DIR` does one round (every `records wake` too) and names the helpers the manager has to
+  message (`poke`) or end (`stop`). The manager never came: 13 minutes after the poke the line in the helper's inbox counts. A
+  down time is no silence. The limit of 20 silent minutes is gone.
+- **Of several open offers the lowest category is taken.** An offer that carries `"cat"` other than 1 waits up to 0.4 seconds
+  for the others. Offers carry no category today: until the master and the broker send it, the first is taken, as before.
+- **One client's `split` splits nothing**: texts only; the master cuts a slice when a second client failed it too.
+Self-test: `tools/client_selftest_rules.py`.
+
 ## A source file with a word such as `password` in its name (1.17.1)
 
 `ChangePasswordModal.tsx`, `resetToken.test.ts`: such a SOURCE file is no secret by its name, so its change is returned (before:
@@ -68,9 +86,8 @@ script, never work the answer out, and write what you learn into the records thr
 ## Smaller slices when a higher model does not help (1.13.0)
 
 `./app.sh next T` answers `split` once the coder failed validation `QNX_SPLIT_AT` times (3, or the ladder's number of
-steps when it has fewer; `0` turns it off) on a slice, before it would answer `exhausted`: the supervisor gives up with `{"code": "split"}` and the gate sends the status `split`. The master (1.16.0)
-cuts the slice into 2 to 4 smaller slices, each coded on its own. Asked once per slice: if the master cannot cut it,
-the slice may come back and the ladder goes on.
+steps when it has fewer; `0` turns it off) on a slice, before it would answer `exhausted`: the supervisor gives up with `{"code": "split"}` and the gate sends the status `split`. The slice goes
+back on offer to the other clients; the master cuts it into smaller slices when a second client failed it too.
 
 ## A dead helper uses no ladder step; an exhausted slice is left alone (1.12.3)
 
@@ -106,7 +123,7 @@ A write to a path that is a device or a pipe (`records totals --out /dev/null`, 
 - **New release hash.** `tools/client.py` changed, so the release hash in a contributor's key file must be the coder
   client's: `./install.sh` prints it (or `python3 tools/client.py release-hash`).
 
-## Coder client 1.6.0: keeping the channel open, barred slices, the supervisor's tools
+## Coder client 1.6.0: keeping the channel open, the supervisor's tools
 
 - **The master's new notices** (signed by the master or its delegated standby, as every notice): `alive` (the master is
   up; it names no task, `task_id` ""), `received` (a result reached the master), `go` (the go-ahead to code a claimed
@@ -115,11 +132,9 @@ A write to a path that is a device or a pipe (`records totals --out /dev/null`, 
   `alive`), mode 600. `alive` writes `<state>/master_seen.json {"last_alive": T}` and sends again every result the
   broker took more than 10 minutes ago that the master never confirmed (no `received` and no receipt since; the master
   counts only the first copy). `received` writes `tasks/<id>/received.json {"received_at": T}`, `go` writes
-  `tasks/<id>/go.json {"go_at": T}` (only for a task this client holds). `drop` adds the task's slice to
-  `<state>/barred.json` and stops the task like a withdraw. `reject`, `answered`, `warn_loop` are only recorded:
+  `tasks/<id>/go.json {"go_at": T}` (only for a task this client holds). `drop` stops the
+  task like a withdraw. `reject`, `answered`, `warn_loop` are only recorded:
   the client supervisor acts on them.
-- **Barred slices** (`barred.json`, slice ID = the task id without its `-r<round>`): an offer of a barred slice is
-  not answered at all; a task of one that comes anyway is refused with the reason `barred`.
 - **`./app.sh status TASK_ID CODE`**: the client supervisor's status code, signed and sent by the running client
   (claim, ack:reject, ask:N, drop:ambiguous, exhausted, appeal:REASON, claim_timeout, p:ROLE:mN:eN:STEP:aN; nothing
   else). `./app.sh status` alone is still the service status. **`./app.sh notices [TASK_ID] [--last N]`**: the
@@ -149,7 +164,7 @@ A write to a path that is a device or a pipe (`records totals --out /dev/null`, 
   other answer: `runner_failed`, nothing published. A run after a restart with `go.json` there claims no more and
   hands over afresh (stale `handoff.json`, `result.json`, `giveup.json` are removed: the repo is cloned anew).
   The client side: a runner may end a task with no result by `tasks/<id>/refused.json {"code": C}` and exit 0
-  (C: `claim_timeout`, `exhausted`, `drop:ambiguous`, `barred`); the task is then done as `refused`, nothing is sent
+  (C: `claim_timeout`, `exhausted`, `drop:ambiguous`, `given_up`, `not_reproducible`, `split`); the task is then done as `refused`, nothing is sent
   or published. The runner gets `QNX_TASK_TIMEOUT` and, when set, `QNX_SUPERVISOR_CMD`. Its log: `tasks/<id>/runner.log`.
 - **Supervisor skill**: the AI agent behind this node follows `skills/client-supervisor/SKILL.md` (its subagents' rules cards in `references/cards/`; documents only, the release hash is unchanged).
 - **Done stats** (the master keeps them for insight and reports): with every finished change the client tells the
@@ -243,7 +258,7 @@ master compares only outcome, steps and findings between two results of one task
 `state.json` (queue, task at work, done, results not yet acknowledged), `status.json` (connected, registered,
 announces; 1.6: `started`, `down_since`), `seq.json` (sequence numbers never go back), `tasks/<id>/` (task.json,
 files/, result.json; 1.6: `sent-result.json`, `received.json`, `go.json`, `done.json`), `receipts/`, (1.6) `notices/`,
-`master_seen.json`, `barred.json`, `records.sqlite`, `client.log` (connect, announce answer, task taken / started /
+`master_seen.json`, `poke-tick.json`, `records.sqlite`, `client.log` (connect, announce answer, task taken / started /
 done, reconnect), `app.log`; (1.12.0) `brokers.json` (the working copy of the broker list), in `state.json` the broker
 of every task (`tasks.<id>.broker`, `done.<id>.broker`) and of the masters' chat messages (`chat_from`), in
 `status.json` `brokers` (each broker connected / registered).
@@ -369,7 +384,7 @@ newer VERSION is skipped.
   the helpers folder (a file watch; it never reads those files), every 10 minutes by a timer, and right after each
   run. One run at a time.
 - The check wakes the supervisor for: a new hand-over (`handoff`); a new notice from the master, the routine `alive`
-  left out (`notices`); a helper that ended, stalled or was never started (`helpers`); the broker or the master gone
+  left out (`notices`); a helper that ended, was silent or was never started (`helpers`); the broker or the master gone
   down (`health`); the 30-minute progress status while a task is in work (`report`); the daily update (`daily`).
   It prints codes only.
 - The coder and the validator are always helpers through files now, so they keep working between passes. Rules:

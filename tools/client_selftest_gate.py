@@ -238,9 +238,9 @@ def test_withdraw(d):
         r.note("drop", code="silent")
 
     done2 = r2.go(sup2)
-    step(done2.get("outcome") == "withdrawn" and not r2.cl.st["outbox"] and "s-7k2q9xw4" in cr.barred_read(r2.sd) and
+    step(done2.get("outcome") == "withdrawn" and not r2.cl.st["outbox"] and not cr.given_up_read(r2.sd, "s-7k2q9xw4") and
          r2.t_end - at["t"] < 0.6 and not os.path.exists(r2.f("result.json")),
-         "drop after the hand-over: the client stops the gate at once; no result, the slice is barred")
+         "drop after the hand-over: the client stops the gate at once; no result; (1.17.2) no bar")
 
 
 def test_giveup(d):
@@ -254,7 +254,8 @@ def test_giveup(d):
 
     done = r.go(sup)
     step(done.get("outcome") == "refused" and done.get("code") == "drop:ambiguous" and r.states()[-1] == "drop:ambiguous"
-         and not r.cl.st["outbox"] and ["giveup", "drop:ambiguous"] in r.events(),
+         and not r.cl.st["outbox"] and ["giveup", "drop:ambiguous"] in r.events() and
+         cr.given_up_read(r.sd, "s-7k2q9xw4") == "drop:ambiguous",
          "giveup.json {code: drop:ambiguous}: the status drop:ambiguous goes, the task ends with no result")
     rn = Run(d, "notrepro", limit=8.0)
 
