@@ -71,9 +71,10 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         read_secret_file, request_json, result_expiry, seal, sha256hex, store_chunk, valid_pub, write_json,
                         answer_headers, b64e, b64d, single_instance, write_pid, HEX64_RE, CODE_RE,
                         allow_list, git_env, publish_repo, url_allowed, check_repo_url,
-                        deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT,
+                        deny_file_lines, deny_rules_of, NO_REDIRECT,
                         check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo,
                         INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
+from client_names import scan_result  # noqa: E402  (1.17.1) the scan before a result repo is published
 import client_dr  # noqa: E402  (1.4.0) a delegated standby master
 import client_chat  # noqa: E402  (1.8.0) free chat with the masters through the broker
 from client_records import slice_of, bar_add, barred_read, exhausted_read  # noqa: E402  (coder 1.6) slices this client is barred from
@@ -2084,8 +2085,8 @@ class Client:
         commit on the task's commit, the branch `result` of this client's OWN new temp repo (public; made with
         this node's own git host credential, or a local bare repository in the lab). The runner's own commits
         and their messages do NOT travel (a file that was committed and deleted again would stay readable in the
-        history of a public repo). BEFORE anything is published every changed path is scanned (scan_change: a
-        link, the deny list by name, a text that looks like a key or a token; this node's own lines in
+        history of a public repo). BEFORE anything is published every changed path is scanned (scan_result: a
+        link, the deny list by name (1.17.1: not a source file such as ChangePasswordModal.tsx), a text that looks like a key or a token; this node's own lines in
         <state dir>/result-deny.txt); one hit -> nothing is published and the result carries the coded finding
         `secret_in_result` (or `link_in_result`). Returns the repo's name {url, ref, head} for the signed
         result, or None when nothing was changed. Only the name travels through the broker."""
@@ -2118,7 +2119,7 @@ class Client:
             raise Refused("patch_too_big", "%d bytes (limit %g MB)" % (len(diff), self.a.patch_max_mb))
         # the scan comes BEFORE the publication: the repo is PUBLIC the moment it is made
         rules = deny_rules_of(deny_file_lines(self.p("result-deny.txt")))
-        hits = await asyncio.get_event_loop().run_in_executor(None, lambda: scan_change(repo, b["base"], head, rules, "qnx-client"))
+        hits = await asyncio.get_event_loop().run_in_executor(None, lambda: scan_result(repo, b["base"], head, rules, "qnx-client"))
         if hits:
             with open(self.p("tasks", tid, "refused-paths.txt"), "w") as f:
                 f.write("".join("%s: %s\n" % (rel, why) for rel, why in hits))
