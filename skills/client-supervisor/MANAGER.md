@@ -77,3 +77,10 @@ host, by you, never inside the container:
 - `APP_UP_TO_DATE`: nothing. `APP_SKIPPED CODE`: tell your user the code and its detail, once.
 - Never mount the clone read-write to update from inside, and never edit the clone yourself.
 
+
+## 5. A client on a master's host (1.17.0, the user's rule, 2026-12-31)
+
+If a master runs on the same host as this client, and this is not the cloud client, this client leaves new offers to
+the other clients first. Set `QNX_YIELD_S=600` in the client's `config.env` (back the file up first) and restart the
+client when no coder or validator helper is running. Set it back to 0 only when no master runs on this host any more,
+or when your user says so. On a host with no master, leave it at 0.

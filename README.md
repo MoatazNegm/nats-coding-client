@@ -11,6 +11,15 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## A client on a master's host lets the other clients go first (1.17.0)
+
+The user's rule. `QNX_YIELD_S` (seconds, default 0 = off; 600 on a host where a master also runs, never the cloud client):
+an offer of a task is not answered until that long after this client first saw it offered. A free client elsewhere answers
+at once and wins it; if nobody takes it, the broker offers the held task again at every announce and this client answers
+when the wait is over. `QNX_YIELD_CAT1_S` (default 120) is the wait for an offer marked `"cat": 1`; offers carry no
+category today, so such a task waits the full `QNX_YIELD_S` until the master and broker send it. Work already held is
+not touched. The client cannot see the other clients' free places, so the wait is what enforces the rule.
+
 ## Customer data is never deleted (1.16.1)
 
 The user's rule, in the skill and the coder and validator cards: customer data or files held in the database (Turso) or in
