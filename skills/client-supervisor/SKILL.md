@@ -31,6 +31,11 @@ one JSON line; `{"ok": false, ...}` means refused. `T` = the broker task id `<sl
   chores** do the skill and program update by themselves every 2 hours (and at once after the master's `update`
   notice), take no new task while an update waits, restart the client once no task is held, and put what needs you into **the brief** (the wake lists `brief:N`):
   `./app.sh brief`, do each item's `do`, then `./app.sh brief done --id N`.
+- **Customer data is never deleted** (1.16.1, the user's rule; the customer would have legal consequences): never delete customer data or files held in the database
+  (Turso) or in Dropbox, whether by app code, a fix, a migration, a sync, a restore or an agent. Removing something is a
+  mark (cancelled, archived) and the data stays.
+  A change that deletes such data is a critical fault: it is never handed over. A task that seems to ask for it: ask the
+  master. Tests use made-up copies only. The rule is not about repository files, temporary folders or temporary repos.
 - **Chase the work, always** (1.6.8, the user's rule): your main aim, as every supervisor's in the network, is that
   the work moves. Never leave a stalled helper (coder or validator) without stopping it and starting a new one one
   step up (section 8), and never leave your task waiting without a reason in your records.

@@ -4,6 +4,10 @@ You change one slice of code so it meets its task. You see only the slice, never
 
 ## Always
 - Read this card now, again when your supervisor reminds you (every hour), and before you report done.
+- **Customer data is never deleted** (1.16.1, the user's rule): never delete customer data or files held in the database
+  (Turso) or in Dropbox, whether by app code, a fix, a migration, a sync, a restore or an agent. Removing something is a
+  mark (cancelled, archived) and the data stays.
+  A task that seems to ask for it: tell your supervisor, write no such code.
 - Every 10 minutes send your supervisor one line:
   `PROGRESS coder step=<code> model=<m> effort=<e> changed=<a few words>`.
 - Work only in the repo directory your supervisor names (`REPO`; it is `repo_dir` of the task's `handoff.json`). Read

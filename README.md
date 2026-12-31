@@ -11,6 +11,13 @@ as ONE commit in its OWN public result repo, and returns only that repo's name. 
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 
+## Customer data is never deleted (1.16.1)
+
+The user's rule, in the skill and the coder and validator cards: customer data or files held in the database (Turso) or in
+Dropbox are never deleted, whether by app code, a fix, a migration, a sync, a restore or an agent. Removal is a mark and the data
+stays; a change that deletes such data is a critical fault. Repository files, temporary folders and temporary repos are not
+meant. Texts only, the program works as in 1.16.0.
+
 ## After a down time the client asks what it still holds (1.15.1)
 
 The user's rules of 2026-12-27 for the client's supervisor, its manager, the coder and the validator: after a usage limit, a
